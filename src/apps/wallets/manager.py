@@ -80,6 +80,7 @@ class WalletManager(BaseApp):
         self.path = None
         self.wallets = []
         self.wallet_load_errors = []
+        self.wallet_load_error_count = 0
         self.wallet_ids_on_disk = False
 
     def init(self, keystore, network, *args, **kwargs):
@@ -118,8 +119,10 @@ class WalletManager(BaseApp):
                 "Some wallets could not be loaded. Other wallets remain "
                 "available; unreadable wallet data was left untouched."
             )
-            if len(self.wallet_load_errors) > 3:
-                message += "\n\nAnd %d more." % (len(self.wallet_load_errors) - 3)
+            if self.wallet_load_error_count > len(self.wallet_load_errors):
+                message += "\n\nAnd %d more." % (
+                    self.wallet_load_error_count - len(self.wallet_load_errors)
+                )
             await show_screen(Alert("Wallet warning", message))
         buttons = [(None, "Your wallets")]
         buttons += [(w, w.name) for w in self.wallets if not w.is_watchonly]
@@ -734,11 +737,18 @@ class WalletManager(BaseApp):
         addr, _ = w.get_address(idx, self.network, branch_idx)
         return addr
 
+    def _record_wallet_load_error(self, message, error):
+        self.wallet_load_error_count += 1
+        if len(self.wallet_load_errors) < 3:
+            # Keep diagnostics useful without retaining unbounded error text.
+            self.wallet_load_errors.append(message + ": " + str(error)[:120])
+
     def load_wallets(self):
         """Loads all wallets from path"""
         try:
             platform.maybe_mkdir(self.path)
             self.wallet_load_errors = []
+            self.wallet_load_error_count = 0
             # Staging directories are never registered wallets. Clean them
             # after an interrupted creation without touching numeric folders.
             for entry in os.ilistdir(self.path):
@@ -749,8 +759,8 @@ class WalletManager(BaseApp):
                         platform.delete_recursively(pending_path, include_self=True)
                         os.sync()
                     except Exception as e:
-                        self.wallet_load_errors.append(
-                            "Could not remove incomplete wallet data: %s" % e
+                        self._record_wallet_load_error(
+                            "Could not remove incomplete wallet data", e
                         )
             # Every wallet is stored in a numeric folder.
             wallet_ids = sorted(
@@ -766,8 +776,8 @@ class WalletManager(BaseApp):
                 try:
                     wallets.append(self.load_wallet(self.path + ("/%d" % wid)))
                 except Exception as e:
-                    self.wallet_load_errors.append(
-                        "Wallet %d could not be loaded: %s" % (wid, e)
+                    self._record_wallet_load_error(
+                        "Wallet %d could not be loaded" % wid, e
                     )
             return wallets
         except Exception as e:

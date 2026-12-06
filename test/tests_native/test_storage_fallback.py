@@ -157,6 +157,22 @@ class StorageFallbackTest(unittest.TestCase):
         finally:
             clear_testdir()
 
+    def test_wallet_load_diagnostics_are_bounded(self):
+        clear_testdir()
+        try:
+            manager = get_wallets_app(get_keystore(), "regtest").manager
+            for wid in range(1, 8):
+                os.mkdir(manager.path + "/%d" % wid)
+            loaded = manager.load_wallets()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(manager.wallet_load_error_count, 7)
+            self.assertEqual(len(manager.wallet_load_errors), 3)
+            self.assertTrue(os.path.exists(manager.path + "/7"))
+            manager.load_wallets()
+            self.assertEqual(manager.wallet_load_error_count, 7)
+        finally:
+            clear_testdir()
+
     def test_new_wallet_id_includes_unreadable_wallet_directories(self):
         clear_testdir()
         try:
