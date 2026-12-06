@@ -89,25 +89,15 @@ class RAMKeyStore(KeyStore):
         return ec.Signature(sig[:64]), flag
 
     @staticmethod
-    def _fallback_exists(path):
-        try:
-            os.stat(path)
-            return True
-        except OSError as e:
-            if e.args and e.args[0] == 2:  # ENOENT
-                return False
-            raise
-
-    @staticmethod
     def _fallback_sync():
         # Replacement barriers must propagate storage flush failures.
         platform.sync()
 
     def _fallback_recover(self, path, key):
         backup = path + ".bak"
-        if not self._fallback_exists(backup):
+        if not platform.path_exists_strict(backup):
             return
-        if self._fallback_exists(path):
+        if platform.path_exists_strict(path):
             # Never discard the backup until the current file authenticates.
             with open(path, "rb") as f:
                 aead_decrypt(f.read(), key)
@@ -131,21 +121,21 @@ class RAMKeyStore(KeyStore):
             self._fallback_recover(path, key)
             temporary = path + ".tmp"
             backup = path + ".bak"
-            if self._fallback_exists(temporary):
+            if platform.path_exists_strict(temporary):
                 os.remove(temporary)
             platform.ensure_qspi_space(len(d))
             with open(temporary, "wb") as f:
                 if f.write(d) != len(d):
                     raise OSError(28)  # ENOSPC / short FAT write
             self._fallback_sync()
-            if self._fallback_exists(path):
+            if platform.path_exists_strict(path):
                 os.rename(path, backup)
                 self._fallback_sync()
             # The destination is absent: FAT's rename-over-existing deletes the
             # old file first, so it must never be used for replacement.
             os.rename(temporary, path)
             self._fallback_sync()
-            if self._fallback_exists(backup):
+            if platform.path_exists_strict(backup):
                 os.remove(backup)
                 self._fallback_sync()
             return
@@ -162,9 +152,9 @@ class RAMKeyStore(KeyStore):
             key = self.idkey
         if key is None:
             raise KeyStoreError("Pass the key please")
-        if platform.is_qspi_path(path) and not self._fallback_exists(path):
+        if platform.is_qspi_path(path) and not platform.path_exists_strict(path):
             backup = path + ".bak"
-            if self._fallback_exists(backup):
+            if platform.path_exists_strict(backup):
                 path = backup
         with open(path, "rb") as f:
             data = f.read()

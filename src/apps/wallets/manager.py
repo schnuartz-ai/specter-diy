@@ -757,7 +757,7 @@ class WalletManager(BaseApp):
                     pending_path = self.path + "/" + entry[0]
                     try:
                         platform.delete_recursively(pending_path, include_self=True)
-                        os.sync()
+                        platform.sync()
                     except Exception as e:
                         self._record_wallet_load_error(
                             "Could not remove incomplete wallet data", e
@@ -801,23 +801,14 @@ class WalletManager(BaseApp):
         w = self.WalletClass.parse("Default&"+desc)
         return self._save_wallet_transactionally(w, path)
 
-    def _path_exists(self, path):
-        try:
-            os.stat(path)
-            return True
-        except OSError as e:
-            if e.args and e.args[0] == 2:  # ENOENT
-                return False
-            raise
-
     def _save_wallet_transactionally(self, wallet, final_path):
         """Persist a complete wallet in staging before registering its path."""
         final_path = final_path.rstrip("/")
         wallet_id = final_path.rsplit("/", 1)[-1]
         staging_path = self.path + "/.pending-wallet-" + wallet_id
-        if self._path_exists(final_path):
+        if platform.path_exists_strict(final_path):
             raise WalletError("Wallet path already exists")
-        if self._path_exists(staging_path):
+        if platform.path_exists_strict(staging_path):
             raise WalletError("Wallet creation is already pending")
 
         if platform.is_qspi_path(final_path):
@@ -837,7 +828,7 @@ class WalletManager(BaseApp):
                     verified.unused_recv != wallet.unused_recv):
                 raise WalletError("Wallet data verification failed")
 
-            if self._path_exists(final_path):
+            if platform.path_exists_strict(final_path):
                 raise WalletError("Wallet path already exists")
             os.rename(staging_path, final_path)
             platform.sync()
@@ -846,7 +837,7 @@ class WalletManager(BaseApp):
         except Exception:
             # If rename already happened, preserve the complete final wallet.
             try:
-                if self._path_exists(staging_path):
+                if platform.path_exists_strict(staging_path):
                     platform.delete_recursively(staging_path, include_self=True)
                     platform.sync()
             except Exception:

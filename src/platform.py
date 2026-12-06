@@ -44,17 +44,24 @@ class CriticalErrorWipeImmediately(Exception):
     pass
 
 
+def path_exists_strict(path):
+    """Treat only ENOENT as absent; propagate storage/integrity errors."""
+    try:
+        os.stat(path)
+        return True
+    except OSError as e:
+        if e.args and e.args[0] == 2:
+            return False
+        raise
+
+
 def maybe_mkdir(path):
     # Check before allocating a directory or growing its parent on the shared
     # internal-flash fallback. Existing directories need no new allocation.
     if is_qspi_path(path):
-        try:
-            os.stat(path)
+        if path_exists_strict(path):
             return
-        except OSError as e:
-            if not e.args or e.args[0] != 2:  # ENOENT
-                raise
-            ensure_qspi_space(1)
+        ensure_qspi_space(1)
         os.mkdir(path)
         os.sync()
         return

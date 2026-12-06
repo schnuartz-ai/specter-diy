@@ -45,6 +45,16 @@ class StorageFallbackTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 platform.fpath("/qspi/wallets")
 
+    def test_strict_path_existence_only_treats_enoent_as_absent(self):
+        with patch.object(platform.os, "stat", return_value=()):
+            self.assertTrue(platform.path_exists_strict("test"))
+        with patch.object(platform.os, "stat", side_effect=OSError(2)):
+            self.assertFalse(platform.path_exists_strict("test"))
+        for err in (OSError(5), OSError(13), OSError()):
+            with patch.object(platform.os, "stat", side_effect=err):
+                with self.assertRaises(OSError):
+                    platform.path_exists_strict("test")
+
     def test_platform_sync_skips_simulator_and_propagates_hardware_errors(self):
         with patch.object(platform, "simulator", True), \
              patch.object(platform.os, "sync") as os_sync:
