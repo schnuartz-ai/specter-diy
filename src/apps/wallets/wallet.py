@@ -117,8 +117,9 @@ class Wallet:
         if self.path is None:
             raise WalletError("Path is not defined")
         maybe_mkdir(self.path)
-        desc = str(self.descriptor)
-        keystore.save_aead(self.path + "/descriptor", plaintext=desc.encode())
+        desc = str(self.descriptor).encode()
+        keystore.save_aead(self.path + "/descriptor", plaintext=desc)
+        del desc
         obj = {"gaps": self.gaps, "name": self.name, "unused_recv": self.unused_recv}
         meta = json.dumps(obj).encode()
         keystore.save_aead(self.path + "/meta", plaintext=meta)

@@ -858,8 +858,13 @@ class WalletManager(BaseApp):
             w = self.WalletClass.parse(desc)
         except Exception as e:
             raise WalletError("Can't parse descriptor\n\n%s" % str(e))
-        if str(w.descriptor) in [str(ww.descriptor) for ww in self.wallets]:
-            raise WalletError("Wallet with this descriptor already exists")
+        # Compare one descriptor at a time; large multisig/miniscript wallets
+        # must not require a list containing every serialized descriptor.
+        descriptor = str(w.descriptor)
+        for existing in self.wallets:
+            if descriptor == str(existing.descriptor):
+                raise WalletError("Wallet with this descriptor already exists")
+        del descriptor
         # check that xpubs and tpubs are not mixed in the same descriptor:
         if not w.check_network(self.Networks[self.network]):
             raise WalletError("Some keys don't belong to the %s network!" % self.Networks[self.network]["name"])
