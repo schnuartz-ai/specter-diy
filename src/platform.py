@@ -400,6 +400,32 @@ def reboot():
         pyb.hard_reset()
 
 
+def _wipe_internal_sector(flash, first_block, end_block, verify):
+    """Fill one physical erase sector in bounded chunks, then flush once."""
+    import hashlib
+
+    expected = hashlib.sha256()
+    for block in range(first_block, end_block, 8):
+        data = os.urandom(len(verify))
+        expected.update(data)
+        if flash.writeblocks(block, data) != 0:
+            raise OSError("Failed to overwrite flash block %d" % block)
+        del data
+
+    if flash.ioctl(3, None) != 0:
+        raise OSError("Failed to flush internal flash sector at block %d" % first_block)
+
+    # Authenticate the complete persisted sector without allocating a 64 KiB
+    # expected-data buffer. Reads must bypass the writeback cache.
+    observed = hashlib.sha256()
+    for block in range(first_block, end_block, 8):
+        if flash.readblocks_persistent(block, verify) != 0:
+            raise OSError("Flash wipe readback failed at block %d" % block)
+        observed.update(verify)
+    if observed.digest() != expected.digest():
+        raise OSError("Flash wipe verification failed at sector %d" % first_block)
+
+
 def wipe():
     """
     Blocks map in disco board
@@ -429,19 +455,20 @@ def wipe():
         f = pyb.Flash()
         block_size = f.ioctl(5, None)
         block_count = f.ioctl(4, None)
-        if block_size <= 0 or block_count < 448:
+        # These physical erase boundaries describe the pinned F469 driver
+        # (512-byte logical blocks, 16 KiB + 16 KiB + 64 KiB internal flash).
+        if block_size != 512 or block_count < 448:
             raise OSError("Flash block map is invalid; wipe aborted")
 
         # Internal flash occupies blocks 256-447. The block count is reported
         # by pyb.Flash and includes QSPI only when that device is enabled.
         qspi_disabled = bool(getattr(pyb, "f469_qspi_disabled", 0))
-        wipe_ranges = [(256, 448)]
-        if not qspi_disabled:
-            if block_count <= 448:
-                raise OSError("QSPI is enabled but is missing from the flash map")
-            wipe_ranges.append((448, block_count))
-        else:
+        if qspi_disabled:
+            if block_count != 448:
+                raise OSError("Unexpected flash map for disabled QSPI")
             print("Warning: QSPI is disabled; only internal flash can be wiped.")
+        elif block_count <= 448:
+            raise OSError("QSPI is enabled but is missing from the flash map")
 
         if not hasattr(f, "readblocks_persistent"):
             raise OSError("Persistent flash readback is unavailable")
@@ -449,22 +476,22 @@ def wipe():
         # chunks on demand instead of forcing a full heap scan per 4 KiB.
         gc.collect()
         verify = bytearray(8 * block_size)
-        for first_block, end_block in wipe_ranges:
-            block = first_block
-            while block < end_block:
-                blocks = min(8, end_block - block)
+        for first_block, end_block in ((256, 288), (288, 320), (320, 448)):
+            _wipe_internal_sector(f, first_block, end_block, verify)
+
+        # The QSPI erase sectors are already 4 KiB, so retain exact byte
+        # comparison of each chunk after its persistence barrier.
+        if not qspi_disabled:
+            for block in range(448, block_count, 8):
+                blocks = min(8, block_count - block)
                 data = os.urandom(blocks * block_size)
                 if f.writeblocks(block, data) != 0:
                     raise OSError("Failed to overwrite flash block %d" % block)
-                # The regular block read may return the dirty writeback cache.
-                # Flush first, then verify using the driver path that bypasses it.
                 if f.ioctl(3, None) != 0:
                     raise OSError("Failed to flush flash blocks %d-%d" % (block, block + blocks - 1))
-                # The last chunk may be shorter on an unusual flash map.
                 readback = verify if len(data) == len(verify) else bytearray(len(data))
-                if (f.readblocks_persistent(block, readback) != 0 or readback != data):
+                if f.readblocks_persistent(block, readback) != 0 or readback != data:
                     raise OSError("Flash wipe verification failed at block %d" % block)
-                block += blocks
                 del data
                 del readback
 

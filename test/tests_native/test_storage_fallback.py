@@ -75,25 +75,28 @@ class StorageFallbackTest(unittest.TestCase):
                 self.pending = {}
                 self.persisted = {}
                 self.raw_reads = 0
-                self.flushes = 0
+                self.flush_ranges = []
                 self.readback_buffers = set()
                 FakeFlash.instance = self
 
             def ioctl(self, command, _arg):
                 if command == 4:
-                    return 448
+                    return block_count
                 if command == 5:
                     return 512
                 if command == 3:
-                    self.flushes += 1
-                    if failure == "flush" or (failure == "final_flush" and self.flushes > 1):
+                    if failure == "flush" or (failure == "final_flush" and not self.pending):
                         return -5
+                    if self.pending:
+                        self.flush_ranges.append((min(self.pending), max(self.pending) + 1))
                     self.persisted.update(self.pending)
                     self.pending.clear()
                     return 0
                 return 0
 
             def writeblocks(self, block, data):
+                if failure == "write":
+                    return -5
                 for offset in range(0, len(data), 512):
                     self.pending[block + offset // 512] = bytes(data[offset:offset + 512])
                 return 0
@@ -104,40 +107,56 @@ class StorageFallbackTest(unittest.TestCase):
             def readblocks_persistent(self, block, data):
                 self.raw_reads += 1
                 self.readback_buffers.add(id(data))
-                if failure == "read":
+                if failure == "read" or (failure == "qspi_read" and block >= 448):
                     return -5
                 for offset in range(0, len(data), 512):
-                    value = self.persisted.get(block + offset // 512, bytes(512))
-                    data[offset:offset + 512] = value
-                if failure == "mismatch" and self.raw_reads == 1:
+                    index = block + offset // 512
+                    if index in self.pending or index not in self.persisted:
+                        raise AssertionError("readback preceded a successful flush")
+                    data[offset:offset + 512] = self.persisted[index]
+                if ((failure == "mismatch" and self.raw_reads == 1) or
+                        (failure == "qspi_mismatch" and block >= 448)):
                     data[0] ^= 1
                 return 0
 
-        for failure in ("success", "flush", "final_flush", "read", "mismatch"):
-            with self.subTest(failure=failure):
-                FakeFlash.instance = None
-                with patch.object(platform, "simulator", False), \
-                     patch.object(platform, "delete_recursively"), \
-                     patch.object(platform.os, "umount", create=True), \
-                     patch.object(platform.pyb, "Flash", FakeFlash, create=True), \
-                     patch.object(platform.pyb, "f469_qspi_disabled", 1, create=True), \
-                     patch.object(platform, "reboot") as reboot:
-                    if failure == "success":
-                        platform.wipe()
-                        self.assertTrue(reboot.called)
-                        self.assertGreater(FakeFlash.instance.raw_reads, 0)
-                        self.assertGreater(FakeFlash.instance.flushes, 0)
-                        self.assertEqual(len(FakeFlash.instance.readback_buffers), 1)
-                    else:
-                        with self.assertRaises(OSError):
+        for qspi_disabled in (0, 1):
+            # A small synthetic QSPI range also exercises a short last chunk.
+            block_count = 448 if qspi_disabled else 467
+            failures = ("success", "write", "flush", "final_flush", "read", "mismatch")
+            if not qspi_disabled:
+                failures += ("qspi_read", "qspi_mismatch")
+            for failure in failures:
+                with self.subTest(qspi_disabled=qspi_disabled, failure=failure):
+                    FakeFlash.instance = None
+                    with patch.object(platform, "simulator", False), \
+                         patch.object(platform, "delete_recursively"), \
+                         patch.object(platform.os, "umount", create=True), \
+                         patch.object(platform.pyb, "Flash", FakeFlash, create=True), \
+                         patch.object(platform.pyb, "f469_qspi_disabled", qspi_disabled, create=True), \
+                         patch.object(platform, "reboot") as reboot:
+                        if failure == "success":
                             platform.wipe()
-                        reboot.assert_not_called()
-                        if failure == "flush":
-                            self.assertEqual(FakeFlash.instance.raw_reads, 0)
-                        if failure == "final_flush":
-                            self.assertGreater(FakeFlash.instance.raw_reads, 0)
-                if failure == "read":
-                    self.assertEqual(FakeFlash.instance.raw_reads, 1)
+                            reboot.assert_called_once()
+                            flash = FakeFlash.instance
+                            self.assertEqual(set(flash.persisted), set(range(256, block_count)))
+                            self.assertEqual(flash.raw_reads, (block_count - 256 + 7) // 8)
+                            expected = [(256, 288), (288, 320), (320, 448)]
+                            if not qspi_disabled:
+                                expected += [(448, 456), (456, 464), (464, 467)]
+                            self.assertEqual(flash.flush_ranges, expected)
+                            self.assertEqual(len(flash.readback_buffers), 1 if qspi_disabled else 2)
+                        else:
+                            with self.assertRaises(OSError):
+                                platform.wipe()
+                            reboot.assert_not_called()
+                            if failure in ("write", "flush"):
+                                self.assertEqual(FakeFlash.instance.raw_reads, 0)
+                            if failure == "read":
+                                self.assertEqual(FakeFlash.instance.raw_reads, 1)
+                            if failure == "final_flush":
+                                self.assertEqual(set(FakeFlash.instance.persisted),
+                                                 set(range(256, block_count)))
+
     def test_corrupt_wallet_does_not_block_or_get_deleted_with_healthy_wallet(self):
         clear_testdir()
         try:
