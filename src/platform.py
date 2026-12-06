@@ -443,6 +443,12 @@ def wipe():
         else:
             print("Warning: QSPI is disabled; only internal flash can be wiped.")
 
+        if not hasattr(f, "readblocks_persistent"):
+            raise OSError("Persistent flash readback is unavailable")
+        # Reuse the readback buffer and let the GC collect temporary random
+        # chunks on demand instead of forcing a full heap scan per 4 KiB.
+        gc.collect()
+        verify = bytearray(8 * block_size)
         for first_block, end_block in wipe_ranges:
             block = first_block
             while block < end_block:
@@ -454,14 +460,13 @@ def wipe():
                 # Flush first, then verify using the driver path that bypasses it.
                 if f.ioctl(3, None) != 0:
                     raise OSError("Failed to flush flash blocks %d-%d" % (block, block + blocks - 1))
-                verify = bytearray(len(data))
-                if (not hasattr(f, "readblocks_persistent") or
-                        f.readblocks_persistent(block, verify) != 0 or verify != data):
+                # The last chunk may be shorter on an unusual flash map.
+                readback = verify if len(data) == len(verify) else bytearray(len(data))
+                if (f.readblocks_persistent(block, readback) != 0 or readback != data):
                     raise OSError("Flash wipe verification failed at block %d" % block)
                 block += blocks
                 del data
-                del verify
-                gc.collect()
+                del readback
 
         if f.ioctl(3, None) != 0:
             raise OSError("Failed to flush flash after wipe")

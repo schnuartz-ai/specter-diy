@@ -76,6 +76,7 @@ class StorageFallbackTest(unittest.TestCase):
                 self.persisted = {}
                 self.raw_reads = 0
                 self.flushes = 0
+                self.readback_buffers = set()
                 FakeFlash.instance = self
 
             def ioctl(self, command, _arg):
@@ -102,6 +103,7 @@ class StorageFallbackTest(unittest.TestCase):
 
             def readblocks_persistent(self, block, data):
                 self.raw_reads += 1
+                self.readback_buffers.add(id(data))
                 if failure == "read":
                     return -5
                 for offset in range(0, len(data), 512):
@@ -125,6 +127,7 @@ class StorageFallbackTest(unittest.TestCase):
                         self.assertTrue(reboot.called)
                         self.assertGreater(FakeFlash.instance.raw_reads, 0)
                         self.assertGreater(FakeFlash.instance.flushes, 0)
+                        self.assertEqual(len(FakeFlash.instance.readback_buffers), 1)
                     else:
                         with self.assertRaises(OSError):
                             platform.wipe()
