@@ -856,15 +856,12 @@ class WalletManager(BaseApp):
         return w
 
     def add_wallet(self, w):
-        wallet_ids = sorted(
-            [
-                int(f[0])
-                for f in os.ilistdir(self.path)
-                if f[0].isdigit() and f[1] == 0x4000
-            ]
-        )
-        # get wallet id
-        wid = (max(wallet_ids) + 1) if wallet_ids else 0
+        # Include unreadable wallets on disk, without allocating or sorting
+        # an intermediate list of IDs.
+        wid = 0
+        for entry in os.ilistdir(self.path):
+            if entry[1] == 0x4000 and entry[0].isdigit():
+                wid = max(wid, int(entry[0]) + 1)
         newpath = self.path + ("/%d" % wid)
         self._save_wallet_transactionally(w, newpath)
         self.wallets.append(w)

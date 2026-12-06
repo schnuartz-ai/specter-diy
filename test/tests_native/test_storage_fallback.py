@@ -157,6 +157,23 @@ class StorageFallbackTest(unittest.TestCase):
         finally:
             clear_testdir()
 
+    def test_new_wallet_id_includes_unreadable_wallet_directories(self):
+        clear_testdir()
+        try:
+            manager = get_wallets_app(get_keystore(), "regtest").manager
+            os.mkdir(manager.path + "/9")
+            os.mkdir(manager.path + "/2")
+            with open(manager.path + "/99", "wb") as f:
+                f.write(b"not a wallet directory")
+            wallet = manager.WalletClass.parse(
+                "Test&" + str(manager.wallets[0].descriptor)
+            )
+            manager.add_wallet(wallet)
+            self.assertEqual(wallet.path, manager.path + "/10")
+            self.assertTrue(os.path.exists(manager.path + "/9"))
+        finally:
+            clear_testdir()
+
     def test_interrupted_transactional_wallet_creation_at_each_persistence_step(self):
         failures = ("mkdir", "descriptor", "meta", "pre_sync", "verify", "rename", "post_sync")
         for failure in failures:
