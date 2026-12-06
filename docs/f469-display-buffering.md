@@ -4,8 +4,12 @@ The F469 display driver keeps two 480×800 ARGB8888 framebuffers in SDRAM.
 LVGL's partial refreshes are written to the back buffer. After the LVGL task
 handler has finished, the LTDC shadow address is reloaded during vertical
 blanking; only once the reload completes can the old front buffer be reused.
-DMA2D copies the new front buffer to the spare buffer so unchanged pixels are
-preserved when LVGL next renders partial rectangles. Transfers are synchronous.
+DMA2D copies only the tracked dirty rectangles from the new front buffer to the
+spare buffer so both contain the same complete frame before the next refresh.
+The eight-entry fixed list merges overlapping and adjacent strips, falling back
+to a full-frame copy if capacity is exceeded. Source and destination strides
+are the full framebuffer pitch. Transfers remain synchronous. Initialisation
+always copies a full frame.
 
 The two buffers occupy `0xC0000000`–`0xC02EDFFF`; the Liquid proof workspace
 starts at `0xC02EE000`, the LVGL draw buffer at `0xC03EE000`, and the SDRAM
@@ -14,7 +18,7 @@ display fault and immediately resets the device before other tasks can process
 queued input. If reset fails, execution halts with interrupts disabled. A
 timeout does not establish which framebuffer LTDC owns.
 
-This changes every display refresh and copies a full frame after each one.
+This changes every display refresh; the copied area depends on dirty regions.
 It requires testing on actual STM32F469 hardware: startup, PIN
 and wallet screens, rapid updates and QR animation, both supported panels,
 and Liquid proof operations. Measure refresh latency and verify that no
