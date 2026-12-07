@@ -7,7 +7,7 @@ merge #414 as well: both introduce reproducible-build.yml.
 | Context | Build | Output / trust |
 | --- | --- | --- |
 | Native CI / #440 paired simulator | Nix, Unix and development STM32 | Experimental PR artifacts; never release signing requests |
-| Production preflight | Docker, production keys, secure bootloader, assembly | Pass/fail on the proposed merge result, no release artifact upload |
+| Production preflight | Docker, production keys, secure bootloader, assembly | Opt-in or release-tooling changes only; no release artifact upload |
 | Reproducible reference build | Same production script, exact reviewed source | Unsigned artifacts, source/submodule/key-set provenance, pre-sign hashes |
 | Release finalization (#416, separate PR) | Independently rebuild the exact reviewed release source | Verify offline signatures before producing final hashes and signed upgrade |
 
@@ -46,9 +46,7 @@ tags with repository rulesets.
   status-App setup. Do not change the dispatcher or grant new secrets here.
 - Run production preflight on this PR and verify an upstream reference build
   against a known historical release. Compare with a separately executed build.
-- Consider requiring the production-preflight check after measuring runtime.
-  Preserve the native and simulator checks; never treat this preflight as the
-  simulator's dedicated App status.
+- Do not require the path-filtered production-preflight check globally: skipped workflows can leave required checks pending. Preserve native and simulator required checks.
 - Adapt #416 to use the same production entry point in reference mode from the
   trusted orchestration checkout, then perform its existing independent
   signature verification. Do not import binaries from the reference artifact.
@@ -59,5 +57,4 @@ tags with repository rulesets.
   integrity check from MD5 to a verified SHA-256 digest.
 - The Nix development builds remain necessary for simulator coverage. This PR
   does not claim that they use the same compiler as the Docker release build.
-  The extra production preflight is intentional coverage, with concurrency
-  cancellation to limit redundant builds of superseded PR revisions.
+  The expensive production preflight is limited to release tooling changes or manual runs. Ordinary PRs retain the existing required firmware status. Release verification must still independently rebuild.
