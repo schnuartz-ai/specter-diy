@@ -1,11 +1,19 @@
 name: Production firmware preflight
 
-# Separate from the paired simulator: this checks the actual release toolchain
-# on the proposed merge result, without publishing or requesting signatures.
+# Opt-in expensive production compilation. Routine PRs use the paired simulator.
+# This never uploads a signing request.
 on:
+  workflow_dispatch:
   pull_request:
     branches: [master]
-  workflow_dispatch:
+    paths:
+      - '.github/workflows/production-preflight.yml'
+      - '.github/workflows/reproducible-build.yml'
+      - 'tools/build-production-firmware.sh'
+      - 'tools/tests/test_production_build.sh'
+      - 'Dockerfile'
+      - 'build_firmware.sh'
+      - 'bootloader'
 
 permissions:
   contents: read
