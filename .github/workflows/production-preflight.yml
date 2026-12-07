@@ -1,0 +1,29 @@
+name: Production firmware preflight
+
+# Separate from the paired simulator: this checks the actual release toolchain
+# on the proposed merge result, without publishing or requesting signatures.
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-preflight-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  production-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Check production build script syntax
+        run: bash -n tools/build-production-firmware.sh
+      - name: Compile and assemble with the release toolchain
+        run: bash tools/build-production-firmware.sh preflight
