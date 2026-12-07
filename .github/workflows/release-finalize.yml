@@ -168,14 +168,21 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      # Validate the tag before checking out candidate source.
+      - name: Validate release tag syntax before checkout
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+
       # source/ = the exact release tag. Everything that is built or inspected
       # comes from here.
       - name: Checkout exact release tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: source
-          submodules: recursive
           fetch-depth: 0
           persist-credentials: false
 
@@ -211,7 +218,7 @@ jobs:
             exit 1
           fi
 
-          TAG_COMMIT="$(git rev-list -n 1 "$RELEASE_TAG")"
+          TAG_COMMIT="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
           HEAD_COMMIT="$(git rev-parse HEAD)"
 
           if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
@@ -234,6 +241,8 @@ jobs:
             echo "       master history can be finalized."
             exit 1
           fi
+
+          git submodule update --init --recursive
 
           VERSION="${RELEASE_TAG#v}"
 
@@ -288,38 +297,9 @@ jobs:
             bootloader/keys/production/pubkeys.c \
             > release/meta/production-keys.txt
 
-      - name: Configure production public keys
-        run: |
-          cp bootloader/keys/production/pubkeys.c \
-             bootloader/keys/selfsigned/pubkeys.c
-
-      - name: Build reproducible Docker image
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            -t specter-reproducible .
-
-      - name: Rebuild unsigned release from exact tag
+      - name: Independently rebuild unsigned release using trusted orchestration
         shell: bash
-        run: |
-          set -euo pipefail
-
-          docker run --rm \
-            --platform linux/amd64 \
-            -v "$PWD:/app" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            specter-reproducible \
-            ./build_firmware.sh \
-              main \
-              bootloader \
-              assemble \
-              ownership \
-            | tee build.log
-
-          test -f release/specter_upgrade.bin
-          test -f release/specter_upgrade_unsigned.bin
-          test -f release/initial_firmware.bin
+        run: bash "$GITHUB_WORKSPACE/trusted/tools/build-production-firmware.sh"
 
       - name: Verify release tag matches firmware version
         shell: bash
