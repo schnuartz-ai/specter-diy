@@ -1,0 +1,106 @@
+name: Reproducible Firmware Build
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - boot/main/boot.py
+  repository_dispatch:
+    types: [reproducible-build]
+
+permissions:
+  contents: read
+
+jobs:
+  reproducible-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Validate trusted workflow and requested ref
+        id: ref
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REQUESTED_REF: ${{ github.event.client_payload.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/reproducible-build.yml@refs/heads/master"
+          ref="${REQUESTED_REF:-$GITHUB_SHA}"
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          elif [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "ref=refs/tags/$ref" >> "$GITHUB_OUTPUT"
+          else
+            echo "Expected a full commit SHA or release tag" >&2
+            exit 1
+          fi
+      - name: Checkout trusted build orchestration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: orchestration
+          persist-credentials: false
+      - name: Checkout candidate source without running it
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify reviewed master ancestry before initializing submodules
+        working-directory: source
+        env:
+          EXPECTED_REF: ${{ steps.ref.outputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$EXPECTED_REF^{commit}")"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master
+          git submodule update --init --recursive
+      - name: Build unsigned production firmware
+        working-directory: source
+        run: bash ../orchestration/tools/build-production-firmware.sh reference
+      - name: Summarize reference build
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '# Unsigned production reference build'
+            echo 'Not a signed release. Independently reproduce the firmware before signing.'
+            echo '## Source commit'
+            cat release/meta/source-commit.txt
+            echo '## Submodules'
+            echo '~~~text'
+            cat release/meta/submodules.txt
+            echo '~~~'
+            echo '## Production key set hash'
+            cat release/meta/production-pubkeys.sha256
+            echo '## Production signing configuration'
+            echo '~~~text'
+            cat release/meta/production-keys.txt
+            grep -E '\.(bootloader_sig_threshold|main_fw_sig_threshold)[[:space:]]*=' bootloader/keys/production/pubkeys.c
+            echo '~~~'
+            echo '## Signing message (verify independently before signing)'
+            echo '~~~text'
+            cat release/meta/signing-message.txt
+            echo '~~~'
+            echo '## Pre-sign hashes (not final release hashes)'
+            echo '~~~text'
+            cat release/sha256.presign.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload unsigned reference artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: specter-reproducible-build
+          path: |
+            source/release/initial_firmware.bin
+            source/release/specter_upgrade.bin
+            source/release/specter_upgrade_unsigned.bin
+            source/release/sha256.presign.txt
+            source/release/meta/
+            source/build.log
+          if-no-files-found: error
+          retention-days: 90
