@@ -14,15 +14,16 @@ if [[ -e release ]]; then
   echo "Expected a clean checkout without a release directory" >&2
   exit 1
 fi
-git submodule status --recursive > /tmp/specter-submodules-$$
-trap 'rm -f "/tmp/specter-submodules-$$"' EXIT
-if grep -Eq '^[-+U]' "/tmp/specter-submodules-$$"; then
+submodules="$(mktemp)"
+trap 'rm -f "$submodules"' EXIT
+git submodule status --recursive > "$submodules"
+if grep -Eq '^[-+U]' "$submodules"; then
   echo "Submodule checkout does not match the source commit" >&2
   exit 1
 fi
 mkdir -p release/meta
 git rev-parse HEAD > release/meta/source-commit.txt
-cp "/tmp/specter-submodules-$$" release/meta/submodules.txt
+cp "$submodules" release/meta/submodules.txt
 sha256sum bootloader/keys/production/pubkeys.c > release/meta/production-pubkeys.sha256
 cp bootloader/keys/production/pubkeys.c bootloader/keys/selfsigned/pubkeys.c
 docker build --platform linux/amd64 -t specter-production-build .
