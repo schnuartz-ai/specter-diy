@@ -25,5 +25,7 @@ jobs:
           persist-credentials: false
       - name: Check production build script syntax
         run: bash -n tools/build-production-firmware.sh
+      - name: Test production build orchestration offline
+        run: bash tools/tests/test_production_build.sh
       - name: Compile and assemble with the release toolchain
         run: bash tools/build-production-firmware.sh preflight
