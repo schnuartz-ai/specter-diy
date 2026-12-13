@@ -50,10 +50,17 @@ class FlashKeyStore(RAMKeyStore):
         """Verify file and load PIN state from it"""
         # If PIN file doesn't exist - create it
         # This can happen if the device was initialized with the smartcard
-        if not platform.file_exists(self.path + "/pin"):
-            self.create_empty_pin_file()
-            return
         try:
+            if not platform.path_exists_strict(self.path + "/pin"):
+                # Switching from a smartcard may legitimately create a PIN,
+                # but an existing internal encryption secret or seed must
+                # never be mistaken for an uninitialized keystore.
+                if (platform.path_exists_strict(self.path + "/enc_secret") or
+                        any(entry[0].lower().startswith("reckless")
+                            for entry in os.ilistdir(self.path))):
+                    raise KeyStoreError("Missing PIN state in existing keystore")
+                self.create_empty_pin_file()
+                return
             # verify that the pin file is ok
             _, data = self.load_aead(self.path + "/pin", self.secret)
             # load pin object
@@ -126,17 +133,28 @@ class FlashKeyStore(RAMKeyStore):
                 % (self._pin_attempts_left, self._pin_attempts_max)
             )
         self._pin_attempts_left = self._pin_attempts_max
+        try:
+            self.save_state()
+            # derive PIN keys for reckless storage
+            self.pin_secret = tagged_hash("pin", self.secret + pin.encode())
+            self.load_enc_secret()
+        except Exception as e:
+            self._is_locked = True
+            self.pin_secret = None
+            self.enc_secret = None
+            raise CriticalErrorWipeImmediately("Could not verify unlock state: %s" % e)
         self._is_locked = False
-        self.save_state()
-        # derive PIN keys for reckless storage
-        self.pin_secret = tagged_hash("pin", self.secret + pin.encode())
-        self.load_enc_secret()
 
     def load_enc_secret(self):
         fpath = self.path + "/enc_secret"
-        if platform.file_exists(fpath):
+        if platform.path_exists_strict(fpath):
             _, secret = self.load_aead(fpath, self.pin_secret)
+            if len(secret) != 32:
+                raise KeyStoreError("Invalid encryption secret")
         else:
+            if any(entry[0].lower().startswith("reckless")
+                   for entry in os.ilistdir(self.path)):
+                raise KeyStoreError("Missing encryption secret for stored key")
             # create new key if it doesn't exist
             secret = get_random_bytes(32)
             self.save_aead(fpath, plaintext=secret, key=self.pin_secret)
@@ -165,9 +183,15 @@ class FlashKeyStore(RAMKeyStore):
             "pin_attempts_left": self._pin_attempts_left,
         }
         data = json.dumps(obj).encode()
+        expected = (self.pin, self._pin_attempts_max, self._pin_attempts_left)
         self.save_aead(self.path + "/pin", plaintext=data, key=self.secret)
-        # check it loads
+        # A missing readback must not recurse into first-time PIN creation.
+        if not platform.path_exists_strict(self.path + "/pin"):
+            raise CriticalErrorWipeImmediately("PIN state missing after write")
+        # Check the exact state rather than merely authenticating any old state.
         self.load_state()
+        if expected != (self.pin, self._pin_attempts_max, self._pin_attempts_left):
+            raise CriticalErrorWipeImmediately("PIN state write did not persist")
 
     def _set_pin(self, pin):
         """Saves hmac of the PIN code for verification later"""

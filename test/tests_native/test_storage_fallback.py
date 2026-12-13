@@ -209,7 +209,7 @@ class StorageFallbackTest(unittest.TestCase):
                         with self.assertRaisesRegex(WalletError, "Restart"):
                             manager.delete_wallet(manager.wallets[0])
                         reopened = get_wallets_app(manager.keystore, "regtest").manager
-                        self.assertFalse(os.path.exists(stage_path))
+                        self.assertEqual(os.path.exists(stage_path), failure == "rename")
                         self.assertEqual(len(reopened.wallets), 2 if failure == "post_sync" else 1)
                         if failure == "post_sync":
                             with self.assertRaisesRegex(WalletError, "already exists"):
@@ -222,7 +222,7 @@ class StorageFallbackTest(unittest.TestCase):
                 finally:
                     clear_testdir()
 
-    def test_abandoned_wallet_staging_directory_is_recovered_without_touching_wallets(self):
+    def test_abandoned_wallet_staging_directory_is_preserved_without_touching_wallets(self):
         clear_testdir()
         try:
             manager = get_wallets_app(get_keystore(), "regtest").manager
@@ -234,8 +234,12 @@ class StorageFallbackTest(unittest.TestCase):
             os.mkdir(possibly_aliased)
             loaded = manager.load_wallets()
             self.assertEqual(len(loaded), 1)
-            self.assertFalse(os.path.exists(pending))
+            self.assertTrue(os.path.exists(pending))
             self.assertTrue(os.path.exists(possibly_aliased))
+            self.assertEqual(manager._next_wallet_id(), 5)
+            with self.assertRaisesRegex(WalletError, "Unresolved"):
+                manager.delete_wallet(manager.wallets[0])
+            self.assertEqual(len(manager.wallets), 1)
             self.assertTrue(os.path.exists(manager.path + "/0/descriptor"))
         finally:
             clear_testdir()
@@ -314,11 +318,12 @@ class StorageFallbackTest(unittest.TestCase):
                         f.write(stored)
 
                 ks._recover_aead_replacement(path, ks.idkey)
-                temporary = ks._reserve_aead_sidecar(path, ".tmp")
-                backup = ks._reserve_aead_sidecar(path, ".bak")
-
-                self.assertEqual(temporary, path + ".tmp.1")
-                self.assertEqual(backup, path + ".bak.1")
+                with self.assertRaisesRegex(Exception, "Unresolved"):
+                    ks._reserve_aead_sidecar(path, ".tmp")
+                with self.assertRaisesRegex(Exception, "Unresolved"):
+                    ks._reserve_aead_sidecar(path, ".bak")
+                with self.assertRaisesRegex(Exception, "Unresolved"):
+                    ks.save_aead(path, plaintext=b"new")
                 self.assertTrue(os.path.exists(path + ".tmp"))
                 self.assertTrue(os.path.exists(path + ".bak"))
                 self.assertEqual(ks.load_aead(path)[1], b"old")
@@ -418,3 +423,62 @@ class StorageFallbackTest(unittest.TestCase):
                     self.assertEqual(ks.load_aead(path)[1], b"old")
         finally:
             clear_testdir()
+
+    def test_sidecars_that_alias_each_other_are_not_deleted(self):
+        clear_testdir()
+        try:
+            ks = get_keystore()
+            path = "testdir/encrypted"
+            with patch.object(platform, "is_qspi_path", return_value=True), \
+                 patch.object(platform, "ensure_qspi_space"):
+                ks.save_aead(path, plaintext=b"current")
+                for suffix in (".bak", ".tmp"):
+                    with open(path + suffix, "wb") as f:
+                        f.write(b"same old cluster chain")
+                with self.assertRaisesRegex(Exception, "Unresolved"):
+                    ks.save_aead(path, plaintext=b"new")
+                self.assertTrue(os.path.exists(path + ".bak"))
+                self.assertTrue(os.path.exists(path + ".tmp"))
+                self.assertEqual(ks.load_aead(path)[1], b"current")
+        finally:
+            clear_testdir()
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_protected_wipe_marker_blocks_release_and_signing(self):
+        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, F469_DISABLE_QSPI="0")
+            for args in ([], ["release"], ["sign"]):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        ["bash", str(script), *args], cwd=tmp, env=env,
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("write-protected firmware range", result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_protected_wipe_marker_blocks_assembly_even_with_matching_image(self):
+        import hashlib
+        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            data = b"firmware image"
+            (root / "bin/specter-diy.hex").write_bytes(data)
+            for component in ("startup", "bootloader"):
+                path = root / "bootloader/build/stm32f469disco" / component / "release"
+                path.mkdir(parents=True)
+                (path / (component + ".hex")).touch()
+            for mode in ("0", "1"):
+                (root / "bin/f469-qspi-mode").write_text(
+                    mode + "\n" + hashlib.sha256(data).hexdigest() + "  ./bin/specter-diy.hex\n"
+                )
+                result = subprocess.run(
+                    ["bash", str(script), "assemble"], cwd=tmp,
+                    env=dict(os.environ, F469_DISABLE_QSPI=mode),
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("write-protected firmware range", result.stderr)
+                self.assertFalse((root / "release").exists())

@@ -121,9 +121,23 @@ int main(void) {
     marker[!MICROPY_HW_F469DISC_DISABLE_QSPI] = 0;
     assert(specter_wipe_recover() != 0 && next_block == 0);
     marker[!MICROPY_HW_F469DISC_DISABLE_QSPI] = UINT32_MAX;
-    marker[MICROPY_HW_F469DISC_DISABLE_QSPI] = 1;
-    assert(specter_wipe_pending() && specter_wipe_recover() != 0 && next_block == 0);
+    // A torn program/erase in the correct policy slot must be recoverable.
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        marker[MICROPY_HW_F469DISC_DISABLE_QSPI] = (uint32_t)1 << bit;
+        next_block = FLASH_PART1_START_BLOCK;
+        formats = closed = persisted = 0;
+        fault = OK;
+        assert(specter_wipe_pending() && specter_wipe_recover() == 0);
+        marker[MICROPY_HW_F469DISC_DISABLE_QSPI] = UINT32_MAX ^ ((uint32_t)1 << bit);
+        next_block = FLASH_PART1_START_BLOCK;
+        formats = closed = persisted = 0;
+        assert(specter_wipe_pending() && specter_wipe_recover() == 0);
+    }
     marker[MICROPY_HW_F469DISC_DISABLE_QSPI] = 0;
+    marker[!MICROPY_HW_F469DISC_DISABLE_QSPI] = 1;
+    next_block = 0;
+    assert(specter_wipe_recover() != 0 && next_block == 0);
+    marker[!MICROPY_HW_F469DISC_DISABLE_QSPI] = UINT32_MAX;
     for (fault = WRITE; fault <= CLOSE; fault++) {
         next_block = FLASH_PART1_START_BLOCK;
         formats = closed = persisted = 0;

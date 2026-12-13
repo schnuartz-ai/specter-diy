@@ -90,48 +90,10 @@ class RAMKeyStore(KeyStore):
 
     @staticmethod
     def _aead_file_exists(path):
-        try:
-            os.stat(path)
-            return True
-        except OSError as e:
-            if e.args and e.args[0] == 2:  # ENOENT
-                return False
-            raise
+        return platform.path_exists_strict(path)
 
     def _aead_sidecar_paths(self, path, suffix):
-        if "/" in path:
-            directory, filename = path.rsplit("/", 1)
-            if not directory:
-                directory = "/"
-        else:
-            directory, filename = ".", path
-
-        prefix = filename + suffix
-        try:
-            entries = os.ilistdir(directory)
-        except OSError as e:
-            if e.args and e.args[0] == 2:  # ENOENT
-                return []
-            raise
-
-        matches = []
-        for entry in entries:
-            name = entry[0]
-            if name == prefix:
-                index = 0
-            elif name.startswith(prefix + "."):
-                number = name[len(prefix) + 1:]
-                if not number.isdigit():
-                    continue
-                index = int(number)
-            else:
-                continue
-
-            sidecar = directory.rstrip("/") + "/" + name
-            matches.append((index, sidecar))
-
-        matches.sort(key=lambda item: item[0], reverse=True)
-        return [item[1] for item in matches]
+        return platform.aead_sidecar_paths(path, suffix)
 
     def _aead_paths_may_alias(self, first, second):
         """Conservatively detect duplicate FAT entries left by a rename."""
@@ -142,6 +104,10 @@ class RAMKeyStore(KeyStore):
                     chunk_size = min(common_size, 256)
                     left_chunk = left.read(chunk_size)
                     right_chunk = right.read(chunk_size)
+                    # A short read is an uncertain storage result, not
+                    # evidence that two entries have independent clusters.
+                    if len(left_chunk) != chunk_size or len(right_chunk) != chunk_size:
+                        return True
                     if left_chunk != right_chunk:
                         return False
                     common_size -= chunk_size
@@ -151,61 +117,53 @@ class RAMKeyStore(KeyStore):
         return True
 
     def _remove_distinct_aead_sidecars(self, path, suffix):
-        removed = False
-        for sidecar in self._aead_sidecar_paths(path, suffix):
-            if self._aead_paths_may_alias(path, sidecar):
-                continue
+        # Compare against every name involved in this transaction, not just
+        # the current file. Two old sidecars can alias each other as well.
+        candidates = self._aead_sidecar_paths(path, suffix)
+        all_paths = ([path] if self._aead_file_exists(path) else [])
+        all_paths += self._aead_sidecar_paths(path, ".tmp")
+        all_paths += self._aead_sidecar_paths(path, ".bak")
+        removable = []
+        for sidecar in candidates:
+            if not any(self._aead_paths_may_alias(sidecar, other)
+                       for other in all_paths if other != sidecar):
+                removable.append(sidecar)
+        for sidecar in removable:
             os.remove(sidecar)
-            removed = True
-        if removed:
+        if removable:
             platform.sync()
 
     def _reserve_aead_sidecar(self, path, suffix):
-        # A previous interrupted rename may have left an alias under the
-        # unsuffixed name. Keep it and use a fresh name rather than truncating
-        # or renaming over a file that may share the current cluster chain.
-        if self._aead_file_exists(path):
-            self._remove_distinct_aead_sidecars(path, suffix)
-        else:
-            # With no current file or recoverable backup, stale temporary
-            # files are uncommitted and can be discarded.
-            for sidecar in self._aead_sidecar_paths(path, suffix):
-                os.remove(sidecar)
-                platform.sync()
-        index = 0
-        while True:
-            sidecar = path + suffix if index == 0 else path + suffix + "." + str(index)
-            if not self._aead_file_exists(sidecar):
-                return sidecar
-            index += 1
+        # Never publish a second transaction over an ambiguous cluster chain.
+        # This also prevents unbounded accumulation of numbered aliases.
+        self._remove_distinct_aead_sidecars(path, suffix)
+        if self._aead_sidecar_paths(path, suffix):
+            raise KeyStoreError("Unresolved storage recovery entries; export data before resetting")
+        return path + suffix
 
     def _recover_aead_replacement(self, path, key):
         backups = self._aead_sidecar_paths(path, ".bak")
         if not backups:
             return
         if self._aead_file_exists(path):
-            # Never discard a backup until the current file authenticates.
             with open(path, "rb") as f:
                 aead_decrypt(f.read(), key)
             platform.sync()
             self._remove_distinct_aead_sidecars(path, ".bak")
         else:
-            # The old file was moved aside before a failed replacement. Try
-            # the newest numbered backup first, then fall back to older ones.
-            first_error = None
-            for backup in backups:
-                try:
-                    with open(backup, "rb") as f:
-                        aead_decrypt(f.read(), key)
-                except Exception as e:
-                    if first_error is None:
-                        first_error = e
-                    continue
-                os.rename(backup, path)
-                platform.sync()
-                return
-            if first_error is not None:
-                raise first_error
+            # Numbered names are not reliable generation counters because
+            # slots were reused by earlier builds. Never choose between
+            # multiple versions or rename a potentially cross-linked entry.
+            if len(backups) != 1:
+                raise KeyStoreError("Ambiguous storage backups")
+            backup = backups[0]
+            with open(backup, "rb") as f:
+                aead_decrypt(f.read(), key)
+            for temporary in self._aead_sidecar_paths(path, ".tmp"):
+                if self._aead_paths_may_alias(backup, temporary):
+                    raise KeyStoreError("Unresolved storage recovery entries")
+            os.rename(backup, path)
+            platform.sync()
 
     def save_aead(self, path, adata=b"", plaintext=b"", key=None):
         """Encrypts and saves plaintext and associated data to file"""
@@ -239,7 +197,8 @@ class RAMKeyStore(KeyStore):
             os.rename(temporary, path)
             platform.sync()
             with open(path, "rb") as f:
-                aead_decrypt(f.read(), key)
+                if f.read() != d:
+                    raise KeyStoreError("Persisted data differs from intended write")
             self._remove_distinct_aead_sidecars(path, ".tmp")
             self._remove_distinct_aead_sidecars(path, ".bak")
             return
@@ -258,16 +217,12 @@ class RAMKeyStore(KeyStore):
         if key is None:
             raise KeyStoreError("Pass the key please")
         if platform.is_app_storage_path(path) and not self._aead_file_exists(path):
-            first_error = None
-            for backup in self._aead_sidecar_paths(path, ".bak"):
-                try:
-                    with open(backup, "rb") as f:
-                        return aead_decrypt(f.read(), key)
-                except Exception as e:
-                    if first_error is None:
-                        first_error = e
-            if first_error is not None:
-                raise first_error
+            backups = self._aead_sidecar_paths(path, ".bak")
+            if len(backups) > 1:
+                raise KeyStoreError("Ambiguous storage backups")
+            if backups:
+                with open(backups[0], "rb") as f:
+                    return aead_decrypt(f.read(), key)
         with open(path, "rb") as f:
             data = f.read()
         return aead_decrypt(data, key)
@@ -298,12 +253,18 @@ class RAMKeyStore(KeyStore):
     def load_secret(self, path):
         """Try to load a secret from file,
         create new if doesn't exist"""
-        try:
-            # try to load secret
-            with open(path + "/secret", "rb") as f:
-                self.secret = f.read()
-        except:
+        secret_path = path + "/secret"
+        if not platform.path_exists_strict(secret_path):
+            # A missing secret in a non-empty keystore is not first boot.
+            if any(entry[0] not in (".", "..") for entry in os.ilistdir(path)):
+                raise CriticalErrorWipeImmediately("Missing device secret in existing keystore")
             self.secret = self.create_new_secret(path)
+            return
+        with open(secret_path, "rb") as f:
+            secret = f.read()
+        if len(secret) != 32:
+            raise CriticalErrorWipeImmediately("Invalid device secret length")
+        self.secret = secret
 
     @property
     def userkey(self):
@@ -326,7 +287,12 @@ class RAMKeyStore(KeyStore):
         secret = get_random_bytes(32)
         # save secret
         with open(path + "/secret", "wb") as f:
-            f.write(secret)
+            if f.write(secret) != len(secret):
+                raise OSError(28)
+        platform.sync()
+        with open(path + "/secret", "rb") as f:
+            if f.read() != secret:
+                raise KeyStoreError("Could not verify device secret")
         self.secret = secret
         return secret
 

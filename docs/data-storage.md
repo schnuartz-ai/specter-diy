@@ -66,8 +66,10 @@ defective QSPI, opt in with `F469_DISABLE_QSPI=1`.
 `build_firmware.sh` puts these experimental images in `release/defective-qspi`.
 Export or migrate data from the physical device before switching policies.
 The experimental firmware leaves that device untouched. Use
-`nobootloader` or `main bootloader assemble` for unsigned experimental builds.
-The release script's signing and production release targets reject this mode.
+`nobootloader` for unsigned hardware testing. Secure-bootloader packaging is
+currently blocked because the proposed reset marker lies in the existing
+bootloader's write-protected firmware range. Neither mode may be signed
+until that compatibility issue is resolved and tested.
 
 Application writes in the fallback share the internal FAT filesystem with the
 keystore. The 16 KiB margin only budgets free space. Both types of data are
@@ -78,10 +80,11 @@ Encrypted files on both application-storage paths use a synced temporary
 file and retain the authenticated previous file until replacement. This
 covers interrupted file replacements while the filesystem remains readable.
 With an authenticated current file, recovery compares stale `.tmp` and `.bak`
-sidecars against its shared data prefix before removing or reusing them. A
-matching prefix may indicate shared FAT clusters, so the sidecar is preserved
-and a numbered name is used. Numbered backups are checked newest first and
-only authenticated content is restored.
+sidecars against every name involved in the transaction before removing them.
+An identical prefix or an unreadable entry may indicate shared FAT clusters;
+ambiguous entries are preserved and further writes are refused. A single
+numbered backup is recognized; multiple backups without a current file are
+ambiguous and never automatically selected.
 The factory-reset log is stored separately from both filesystems.
 
 ### Wallet Data
@@ -191,3 +194,8 @@ The idkey used for wallet data is the private key at derivation path
 `m/0x1D'` from your seed — so wallet data is tied to your specific
 mnemonic: it stays unreadable without the seed, and tampering is detected
 when the files are loaded.
+
+
+### Interrupted FAT transactions
+
+If recovery leaves potentially cross-linked FAT entries, the firmware preserves them instead of reusing or recursively deleting them. Export readable application data and use a factory reset to reclaim the affected storage. A numbered backup is recognized, but multiple competing backup versions are treated as ambiguous rather than restoring an older security policy. The 16 KiB reserve in the unsigned defective-QSPI build is a logical allocation budget, not physical isolation from the keystore: an internal flash sector failure can affect both namespaces. This build remains experimental and is not suitable for production signing until partition-level isolation or hardware-qualified equivalent protection exists.

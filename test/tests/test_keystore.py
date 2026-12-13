@@ -107,3 +107,35 @@ class FlashKeyStoreTest(TestCase):
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
         self.assertTrue("secret" in files)
         self.assertTrue("pin" in files)
+
+    def test_missing_secret_does_not_reinitialize_existing_keystore(self):
+        ks = self.get_keystore()
+        init_keystore(ks)
+        os.remove(TEST_DIR + "/secret")
+        with self.assertRaises(platform.CriticalErrorWipeImmediately):
+            init_keystore(FlashKeyStore())
+        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/secret"))
+
+    def test_missing_pin_does_not_reinitialize_existing_encryption_secret(self):
+        ks = self.get_keystore()
+        init_keystore(ks)
+        with open(TEST_DIR + "/enc_secret", "wb") as f:
+            f.write(b"existing state")
+        os.remove(TEST_DIR + "/pin")
+        with self.assertRaises(platform.CriticalErrorWipeImmediately):
+            init_keystore(FlashKeyStore())
+        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin"))
+
+    def test_missing_pin_write_readback_is_not_first_boot(self):
+        ks = self.get_keystore()
+        init_keystore(ks)
+        original = ks.save_aead
+        def drop_pin(path, *args, **kwargs):
+            if path == TEST_DIR + "/pin":
+                os.remove(path)
+            else:
+                return original(path, *args, **kwargs)
+        ks.save_aead = drop_pin
+        with self.assertRaises(platform.CriticalErrorWipeImmediately):
+            ks.save_state()
+        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin"))
