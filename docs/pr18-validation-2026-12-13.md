@@ -84,12 +84,32 @@ reported completed recovery, passed its board self-test and fully erased the
 marker again. These tests inject durable partial-record states; they do not
 emulate an analog voltage ramp or a power cut during a physical sector erase.
 
-A cold-start recovery test is prepared: a fresh sentinel was flushed and a
-pending wipe record (`FFFFFFFF 00000000`) was programmed and read back. The MCU
-was left halted BEFORE recovery, waiting for the user to remove all board power.
-Its outcome is pending.
+Cold-start recovery: a fresh sentinel was flushed and a pending wipe record
+(`FFFFFFFF 00000000`) was programmed and read back. The MCU was left halted
+BEFORE recovery. The user then removed all board power and reconnected it.
+After resolving a USB enumeration error by reconnecting again, SWD readback
+showed `FFFFFFFF FFFFFFFF`, the cold-start sentinel was absent, and the board
+reported `PR18_TEST_PASS`. The persistent self-test counter was 2, consistent
+with the additional reconnect; the one-shot recovery flag was already false on
+this subsequent boot. This demonstrates completed recovery across the physical
+power cycle, without claiming an interruption during a sector erase.
 
 Display update calls and MCU memory checks do not prove the user's visible
 display or touch-confirmation timing. Secure-bootloader operation, a working
 normal-QSPI board, and timed brownouts during actual flash erase/program remain
 outside the hardware evidence collected here.
+
+Additional existing status-reporting caveat: `boot/main/boot.py` hardcodes
+`platform.bootloader_locked = True`, including for the unsigned no-bootloader
+image used here. That field is not evidence of secure boot. SWD option-byte
+readback showed no active protection on this test board; its firmware boot-mode
+and flash-protection fields must be considered separately. This should be
+corrected before presenting an unsigned image as a protected wallet firmware.
+
+Final board state: the test sentinel was removed and the normal-interface,
+unsigned defective-QSPI firmware was programmed with readback verification and
+hardware reset. Image `fallback-main.hex` SHA256:
+`912c197a534306e8a690287ee027d771c02d182e7a697ec86563916a058a2975`.
+The main firmware contains the reviewed application code rather than the
+automated board-check boot script. Human visual/touch confirmation is pending.
+No firmware signing, GitHub posting or merge was performed.
