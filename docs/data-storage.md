@@ -191,3 +191,8 @@ The idkey used for wallet data is the private key at derivation path
 `m/0x1D'` from your seed — so wallet data is tied to your specific
 mnemonic: it stays unreadable without the seed, and tampering is detected
 when the files are loaded.
+
+
+### Interrupted FAT transactions
+
+If recovery leaves potentially cross-linked FAT entries, the firmware preserves them instead of reusing or recursively deleting them. Export readable application data and use a factory reset to reclaim the affected storage. A numbered backup is recognized, but multiple competing backup versions are treated as ambiguous rather than restoring an older security policy. The 16 KiB reserve in the unsigned defective-QSPI build is a logical allocation budget, not physical isolation from the keystore: an internal flash sector failure can affect both namespaces. This build remains experimental and is not suitable for production signing until partition-level isolation or hardware-qualified equivalent protection exists.

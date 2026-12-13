@@ -67,3 +67,29 @@ class HostSettingsRecoveryTest(unittest.TestCase):
         finally:
             clear_testdir()
 
+
+    def test_numbered_backup_does_not_restore_default_host_policy(self):
+        clear_testdir()
+        try:
+            from tests.util import get_keystore
+            import platform
+            ks = get_keystore()
+            class TestHost(Host):
+                SETTINGS_DIR = "testdir/host-settings"
+
+            host = TestHost("testdir/hosts")
+            path = host.settings_fname
+            with patch.object(platform, "is_qspi_path", return_value=True), \
+                 patch.object(platform, "ensure_qspi_space"):
+                ks.save_aead(path, adata=b'{"enabled":false}', key=ks.settings_key)
+                os.rename(path, path + ".bak.7")
+                self.assertFalse(host.load_settings(ks)["enabled"])
+                self.assertFalse(host.is_enabled)
+                # Conflicting backup versions must not silently enable a host.
+                ks.save_aead(path, adata=b'{"enabled":true}', key=ks.settings_key)
+                os.rename(path, path + ".bak.7")
+                with open(path + ".bak.8", "wb") as f:
+                    f.write(b"corrupt")
+                self.assertFalse(host.load_settings(ks)["enabled"])
+        finally:
+            clear_testdir()

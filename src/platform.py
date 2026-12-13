@@ -318,6 +318,72 @@ def sync():
     os.sync()
 
 
+def path_exists_strict(path):
+    """Only ENOENT is absence; propagate actual storage failures."""
+    try:
+        os.stat(path)
+        return True
+    except OSError as e:
+        if e.args and e.args[0] == 2:
+            return False
+        raise
+
+
+def aead_sidecar_paths(path, suffix):
+    if "/" in path:
+        directory, filename = path.rsplit("/", 1)
+        if not directory:
+            directory = "/"
+    else:
+        directory, filename = ".", path
+
+    prefix = filename + suffix
+    try:
+        entries = os.ilistdir(directory)
+    except OSError as e:
+        if e.args and e.args[0] == 2:  # ENOENT
+            return []
+        raise
+
+    matches = []
+    for entry in entries:
+        name = entry[0]
+        if name == prefix:
+            index = 0
+        elif name.startswith(prefix + "."):
+            number = name[len(prefix) + 1:]
+            if not number.isdigit():
+                continue
+            index = int(number)
+        else:
+            continue
+
+        sidecar = directory.rstrip("/") + "/" + name
+        matches.append((index, sidecar))
+
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in matches]
+
+def aead_storage_exists(path):
+    """Detect the current file and every recoverable backup name."""
+    return path_exists_strict(path) or bool(aead_sidecar_paths(path, ".bak"))
+
+
+def assert_no_storage_sidecars(path):
+    """Do not recursively unlink entries that may share FAT cluster chains."""
+    for entry in os.ilistdir(path):
+        name = entry[0]
+        if name in (".", ".."):
+            continue
+        parts = name.lower().split(".")
+        if (name.lower().startswith(".pending-wallet-") or
+                parts[-1] in ("bak", "tmp") or
+                (len(parts) > 2 and parts[-1].isdigit() and parts[-2] in ("bak", "tmp"))):
+            raise OSError("Unresolved storage recovery entries; export data before resetting")
+        if entry[1] == 0x4000:
+            assert_no_storage_sidecars(path.rstrip("/") + "/" + name)
+
+
 def file_exists(fname: str) -> bool:
     try:
         with open(fname, "rb"):

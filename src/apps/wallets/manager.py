@@ -104,7 +104,7 @@ class WalletManager(BaseApp):
         self.path = path
         self.wallets = self.load_wallets()
         if not self.wallets and not self.wallet_ids_on_disk:
-            default_path = self.path + "/0"
+            default_path = self.path + "/%d" % self._next_wallet_id()
             w = self.create_default_wallet(path=default_path)
             self.wallets = [w]
 
@@ -749,24 +749,15 @@ class WalletManager(BaseApp):
         try:
             platform.maybe_mkdir(self.path)
             self.wallet_load_errors = []
-            # Staging directories are never registered wallets. Clean them
-            # after an interrupted creation without touching numeric folders.
+            # Preserve orphan staging entries. After a torn FAT directory
+            # rename they may reference the same cluster chain as another
+            # directory, and cannot safely be reclaimed without filesystem
+            # repair. Never reuse their IDs or recursively unlink them.
             for entry in os.ilistdir(self.path):
-                if (entry[1] == 0x4000 and
-                        entry[0].startswith(".pending-wallet-")):
-                    pending_path = self.path + "/" + entry[0]
-                    wallet_id = entry[0][len(".pending-wallet-"):]
-                    try:
-                        # FAT can install the new directory entry before
-                        # removing the old one. They may share the same data.
-                        if not wallet_id.isdigit() or self._path_exists(self.path + "/" + wallet_id):
-                            continue
-                        platform.delete_recursively(pending_path, include_self=True)
-                        os.sync()
-                    except Exception as e:
-                        self.wallet_load_errors.append(
-                            "Could not remove incomplete wallet data: %s" % e
-                        )
+                if entry[1] == 0x4000 and entry[0].startswith(".pending-wallet-"):
+                    self.wallet_load_errors.append(
+                        "Incomplete wallet creation preserved: %s" % entry[0]
+                    )
             # Every wallet is stored in a numeric folder.
             wallet_ids = sorted(
                 [
@@ -860,6 +851,7 @@ class WalletManager(BaseApp):
                 raise WalletError("Wallet save could not be verified. Restart to reload wallets: %s" % e)
             try:
                 if self._path_exists(staging_path):
+                    platform.assert_no_storage_sidecars(staging_path)
                     platform.delete_recursively(staging_path, include_self=True)
                     platform.sync()
             except Exception:
@@ -878,18 +870,21 @@ class WalletManager(BaseApp):
             raise WalletError("Some keys don't belong to the %s network!" % self.Networks[self.network]["name"])
         return w
 
+    def _next_wallet_id(self):
+        ids = []
+        for entry in os.ilistdir(self.path):
+            if entry[1] != 0x4000:
+                continue
+            name = entry[0]
+            if name.startswith(".pending-wallet-"):
+                name = name[len(".pending-wallet-"):]
+            if name.isdigit():
+                ids.append(int(name))
+        return max(ids) + 1 if ids else 0
+
     def add_wallet(self, w):
         self._require_wallet_storage()
-        wallet_ids = sorted(
-            [
-                int(f[0])
-                for f in os.ilistdir(self.path)
-                if f[0].isdigit() and f[1] == 0x4000
-            ]
-        )
-        # get wallet id
-        wid = (max(wallet_ids) + 1) if wallet_ids else 0
-        newpath = self.path + ("/%d" % wid)
+        newpath = self.path + "/%d" % self._next_wallet_id()
         self._save_wallet_transactionally(w, newpath)
         self.wallets.append(w)
 
@@ -897,8 +892,17 @@ class WalletManager(BaseApp):
         self._require_wallet_storage()
         if w not in self.wallets:
             raise WalletError("Wallet not found")
-        self.wallets.pop(self.wallets.index(w))
-        w.wipe()
+        wallet_id = w.path.rstrip("/").rsplit("/", 1)[-1]
+        if self._path_exists(self.path + "/.pending-wallet-" + wallet_id):
+            raise WalletError("Unresolved wallet storage entries; export data before resetting")
+        platform.assert_no_storage_sidecars(w.path)
+        try:
+            w.wipe()
+            platform.sync()
+        except Exception:
+            self._commit_uncertain = True
+            raise
+        self.wallets.remove(w)
 
     def find_wallet_from_address(self, addr: str, paths=None, index=None):
         if index is not None:
@@ -1143,6 +1147,12 @@ class WalletManager(BaseApp):
     def wipe(self):
         """Deletes all wallets info"""
         self._require_wallet_storage()
+        platform.assert_no_storage_sidecars(self.root_path)
+        try:
+            platform.delete_recursively(self.root_path)
+            platform.sync()
+        except Exception:
+            self._commit_uncertain = True
+            raise
         self.wallets = []
         self.path = None
-        platform.delete_recursively(self.root_path)

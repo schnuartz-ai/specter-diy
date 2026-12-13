@@ -543,19 +543,11 @@ class Specter:
         if fname is None:
             fname = self.settings_fname
         try:
-            os.stat(fname)
+            if not platform.aead_storage_exists(fname):
+                return {}
         except OSError as e:
-            if not e.args or e.args[0] != 2:  # Only ENOENT means absent.
-                print("Global settings unavailable; using safe defaults:", e)
-                return {}
-            # Let the keystore recover its backup after an interrupted rename.
-            try:
-                os.stat(fname + ".bak")
-            except OSError as backup_error:
-                if backup_error.args and backup_error.args[0] == 2:
-                    return {}
-                print("Global settings backup unavailable; using safe defaults:", backup_error)
-                return {}
+            print("Global settings unavailable; using safe defaults:", e)
+            return {}
 
         try:
             adata, _ = self.keystore.load_aead(fname, key=self.keystore.settings_key)
