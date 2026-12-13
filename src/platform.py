@@ -337,7 +337,7 @@ def aead_sidecar_paths(path, suffix):
     else:
         directory, filename = ".", path
 
-    prefix = filename + suffix
+    prefix = (filename + suffix).lower()
     try:
         entries = os.ilistdir(directory)
     except OSError as e:
@@ -348,21 +348,17 @@ def aead_sidecar_paths(path, suffix):
     matches = []
     for entry in entries:
         name = entry[0]
-        if name == prefix:
-            index = 0
-        elif name.startswith(prefix + "."):
-            number = name[len(prefix) + 1:]
+        folded = name.lower()
+        if folded != prefix:
+            if not folded.startswith(prefix + "."):
+                continue
+            number = folded[len(prefix) + 1:]
             if not number.isdigit():
                 continue
-            index = int(number)
-        else:
-            continue
+        # Order is deliberately irrelevant: multiple backups are ambiguous.
+        matches.append(directory.rstrip("/") + "/" + name)
 
-        sidecar = directory.rstrip("/") + "/" + name
-        matches.append((index, sidecar))
-
-    matches.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in matches]
+    return sorted(matches)
 
 def aead_storage_exists(path):
     """Detect the current file and every recoverable backup name."""

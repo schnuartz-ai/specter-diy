@@ -104,6 +104,10 @@ class RAMKeyStore(KeyStore):
                     chunk_size = min(common_size, 256)
                     left_chunk = left.read(chunk_size)
                     right_chunk = right.read(chunk_size)
+                    # A short read is an uncertain storage result, not
+                    # evidence that two entries have independent clusters.
+                    if len(left_chunk) != chunk_size or len(right_chunk) != chunk_size:
+                        return True
                     if left_chunk != right_chunk:
                         return False
                     common_size -= chunk_size

@@ -33,6 +33,19 @@ if [ "$F469_DISABLE_QSPI" = 1 ]; then
   done
 fi
 
+# The pinned secure bootloader write-protects the full 1664 KiB main
+# firmware range, including the wipe record in sector 20. Do not generate
+# or sign a deployable image until the marker location is compatible.
+refuse_protected_wipe_release() {
+  echo "Release blocked: factory-reset marker is in the secure bootloader's write-protected firmware range." >&2
+  exit 1
+}
+for action in "${ACTIONS[@]}"; do
+  case "$action" in
+    all|release|sign) refuse_protected_wipe_release ;;
+  esac
+done
+
 firmware_build_record() {
   printf '%s\n' "$F469_DISABLE_QSPI"
   sha256sum ./bin/specter-diy.hex
@@ -95,6 +108,8 @@ ${ENDCOLOR}"
     exit 1
   fi
 
+
+  refuse_protected_wipe_release
 
   mkdir -p "$RELEASE_DIR"
 

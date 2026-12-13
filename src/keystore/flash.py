@@ -185,6 +185,9 @@ class FlashKeyStore(RAMKeyStore):
         data = json.dumps(obj).encode()
         expected = (self.pin, self._pin_attempts_max, self._pin_attempts_left)
         self.save_aead(self.path + "/pin", plaintext=data, key=self.secret)
+        # A missing readback must not recurse into first-time PIN creation.
+        if not platform.path_exists_strict(self.path + "/pin"):
+            raise CriticalErrorWipeImmediately("PIN state missing after write")
         # Check the exact state rather than merely authenticating any old state.
         self.load_state()
         if expected != (self.pin, self._pin_attempts_max, self._pin_attempts_left):

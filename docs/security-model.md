@@ -178,11 +178,16 @@ Brute-force protection is enforced on the device:
 - Factory reset records its intent in a reserved MCU flash sector and restarts.
   Startup verifies the storage overwrite and recreates the filesystems before
   it clears the marker. If storage recovery stops, the red LED stays lit.
-  A valid marker retries the wipe on the next power cycle in the same QSPI
-  mode. An incomplete marker keeps the device locked until a hardware
-  filesystem reset is requested with the same storage policy. On success
-  the first startup reports whether QSPI was included. About this device
-  identifies the experimental internal-flash-only mode.
+  A non-erased marker, including a torn marker, retries the wipe on the
+  next power cycle when only the current QSPI policy slot is set. An
+  opposite or ambiguous policy fails closed. On success the first startup
+  reports whether QSPI was included. About this device identifies the
+  experimental internal-flash-only mode.
+  **Release blocker:** the current secure bootloader write-protects the
+  entire main firmware range, including sector 20 where this marker is
+  located. The release script refuses assembly and signing until a
+  compatible writable marker location is defined and tested; do not
+  disable firmware write protection as a workaround.
 - The wipe overwrites the internal flash filesystem and the enabled QSPI
   filesystem. The smartcard is unaffected and relies on its own attempt counter.
   It bricks

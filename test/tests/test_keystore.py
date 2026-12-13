@@ -125,3 +125,17 @@ class FlashKeyStoreTest(TestCase):
         with self.assertRaises(platform.CriticalErrorWipeImmediately):
             init_keystore(FlashKeyStore())
         self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin"))
+
+    def test_missing_pin_write_readback_is_not_first_boot(self):
+        ks = self.get_keystore()
+        init_keystore(ks)
+        original = ks.save_aead
+        def drop_pin(path, *args, **kwargs):
+            if path == TEST_DIR + "/pin":
+                os.remove(path)
+            else:
+                return original(path, *args, **kwargs)
+        ks.save_aead = drop_pin
+        with self.assertRaises(platform.CriticalErrorWipeImmediately):
+            ks.save_state()
+        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin"))

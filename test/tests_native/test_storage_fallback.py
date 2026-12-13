@@ -442,3 +442,17 @@ class StorageFallbackTest(unittest.TestCase):
                 self.assertEqual(ks.load_aead(path)[1], b"current")
         finally:
             clear_testdir()
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_protected_wipe_marker_blocks_release_and_signing(self):
+        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, F469_DISABLE_QSPI="0")
+            for args in ([], ["release"], ["sign"]):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        ["bash", str(script), *args], cwd=tmp, env=env,
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("write-protected firmware range", result.stderr)
