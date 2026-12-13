@@ -13,6 +13,8 @@ import io
 import os
 import sys
 import importlib.util
+import struct
+import zlib
 
 import pytest
 
@@ -99,6 +101,28 @@ def check(upgrade_bytes, provided_count):
     )
 
 
+def append_duplicate_raw_signature(upgrade_bytes):
+    """Append a serialized duplicate while keeping the section CRCs valid."""
+    data = bytearray(upgrade_bytes)
+    offset = 0
+    while offset < len(data):
+        header = bytearray(data[offset:offset + 256])
+        name = bytes(header[8:24]).split(b"\0", 1)[0]
+        payload_size = struct.unpack_from("<I", header, 28)[0]
+        payload_start = offset + 256
+        payload_end = payload_start + payload_size
+        payload = bytes(data[payload_start:payload_end])
+        if name == b"sign":
+            assert payload_size >= 80
+            new_payload = payload + payload[:80]
+            struct.pack_into("<I", header, 28, len(new_payload))
+            struct.pack_into("<I", header, 32, zlib.crc32(new_payload) & 0xFFFFFFFF)
+            struct.pack_into("<I", header, 252, zlib.crc32(header[:252]) & 0xFFFFFFFF)
+            return bytes(data[:offset]) + bytes(header) + new_payload + bytes(data[payload_end:])
+        offset = payload_end
+    raise AssertionError("signature section not found")
+
+
 # --- bootloader upgrade: vendor-only, threshold 2 ---------------------------
 def test_two_distinct_vendor_signatures_accepted():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
@@ -171,6 +195,13 @@ def test_duplicate_signer_backstop_in_verifier():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
     res = check(u, 3)  # claim 3 provided but file has 2 distinct signers
     assert not res.ok and "duplicate signer" in res.reason
+
+
+def test_duplicate_raw_signature_record_rejected():
+    u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
+    u = append_duplicate_raw_signature(u)
+    res = check(u, 2)
+    assert not res.ok and "duplicate raw signer record" in res.reason
 
 
 # --- main-firmware-only upgrade: vendor OR maintainer, threshold 3 ----------

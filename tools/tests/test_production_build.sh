@@ -5,6 +5,7 @@ script="$(cd "$(dirname "$0")/.." && pwd)/build-production-firmware.sh"
 repo_root="$(cd "$(dirname "$script")/.." && pwd)"
 workflow="$repo_root/.github/workflows/reproducible-build.yml"
 contract="$repo_root/.github/workflows/production-build-contract.yml"
+finalize="$repo_root/.github/workflows/release-finalize.yml"
 grep -Fq 'working-directory: source' "$workflow"
 grep -Fq 'bash "$GITHUB_WORKSPACE/trusted/tools/build-production-firmware.sh" --prepare' "$workflow"
 grep -Fq 'release/meta/production-pubkeys.sha256' "$workflow"
@@ -19,6 +20,22 @@ grep -Fq 'run: bash -n tools/build-production-firmware.sh' "$contract"
 grep -Fq 'run: bash -n tools/tests/test_production_build.sh' "$contract"
 grep -Fq 'name: Verify pre-sign artifacts after metadata write' "$workflow"
 grep -Fq 'sha256sum --check sha256.presign.txt' "$workflow"
+grep -Fq 'python3 "$GITHUB_WORKSPACE/trusted/bootloader/tools/parse_pubkeys.py"' "$workflow"
+grep -Fq 'python3 "$GITHUB_WORKSPACE/trusted/bootloader/tools/parse_pubkeys.py"' "$finalize"
+if grep -Eq '^  workflow_dispatch:' "$finalize"; then
+  echo "Release finalization must only use the default-branch dispatch trigger" >&2
+  exit 1
+fi
+grep -Fq 'RELEASE_TAG="$RELEASE_TAG" EXPECTED_SIG_COUNT="$PROVIDED_SIG_COUNT" python3 - <<' "$finalize"
+grep -Fq 'Final release package matches the exact allowlist.' "$finalize"
+policy_line="$(grep -nF 'name: Enforce final release policy with trusted tooling' "$finalize" | cut -d: -f1)"
+summary_line="$(grep -nF 'name: Create final release summary' "$finalize" | cut -d: -f1)"
+upload_line="$(grep -nF 'name: Upload final release package' "$finalize" | cut -d: -f1)"
+[[ -n "$policy_line" && -n "$summary_line" && -n "$upload_line" && "$policy_line" -lt "$summary_line" && "$summary_line" -lt "$upload_line" ]]
+if sed -n "${policy_line},$((summary_line - 1))p" "$finalize" | grep -Eq 'docker run|python3 ./bootloader/tools/'; then
+  echo "Release-tag-controlled tooling must not run after the trusted final policy gate" >&2
+  exit 1
+fi
 prepare_line="$(grep -nF 'build-production-firmware.sh" --prepare' "$workflow" | head -1 | cut -d: -f1)"
 ancestry_line="$(grep -nF 'name: Refuse unreviewed refs' "$workflow" | cut -d: -f1)"
 metadata_line="$(grep -nF 'name: Record exact build inputs' "$workflow" | cut -d: -f1)"
@@ -49,6 +66,8 @@ case "$1" in
       unexpected-output) printf 'unexpected\n' > release/unexpected.bin ;;
       release-symlink) rm -rf release; ln -s missing-release release ;;
       mutate-key) printf 'changed key\n' > bootloader/keys/production/pubkeys.c ;;
+      mutate-source) printf 'changed build input\n' > build_firmware.sh ;;
+      mutate-submodule) printf 'changed submodule input\n' > bootloader/test-submodule/input.txt ;;
       mutate-metadata)
         printf 'replacement key metadata\n' > release/meta/production-keys.txt
         ;;
@@ -74,8 +93,11 @@ fixture() {
   mkdir -p "$root/$1/bootloader/keys/"{production,selfsigned}
   cd "$root/$1"
   git init -q
-  git -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm fixture
   echo 'public key fixture' > bootloader/keys/production/pubkeys.c
+  echo 'selfsigned key fixture' > bootloader/keys/selfsigned/pubkeys.c
+  echo 'build input fixture' > build_firmware.sh
+  git add bootloader/keys/production/pubkeys.c bootloader/keys/selfsigned/pubkeys.c build_firmware.sh
+  git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
 }
 prepare_metadata() {
   bash "$script" --prepare
@@ -107,12 +129,26 @@ cmp bootloader/keys/{production,selfsigned}/pubkeys.c
 (cd release && sha256sum --check sha256.presign.txt)
 test ! -e release/sha256.txt
 reject
-for case_name in fail missing mismatch empty symlink unexpected-output release-symlink mutate-key mutate-metadata mutate-source-commit mutate-submodules build-log-symlink; do
+for case_name in fail missing mismatch empty symlink unexpected-output release-symlink mutate-key mutate-source mutate-metadata mutate-source-commit mutate-submodules build-log-symlink; do
   fixture "$case_name"
   prepare_metadata
   BUILD_CASE="$case_name" reject
   test ! -e release/sha256.presign.txt
 done
+fixture mutate_submodule_tree
+mkdir -p "$root/submodule-source"
+cd "$root/submodule-source"
+git init -q
+echo 'submodule input fixture' > input.txt
+git add input.txt
+git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+cd "$root/mutate_submodule_tree"
+git -c protocol.file.allow=always submodule add --quiet "$root/submodule-source" bootloader/test-submodule
+git add .gitmodules bootloader/test-submodule
+git -c user.name=Test -c user.email=test@example.invalid commit -qm 'add tracked submodule fixture'
+prepare_metadata
+BUILD_CASE=mutate-submodule reject
+test ! -e release/sha256.presign.txt
 fixture stale_log
 prepare_metadata
 touch build.log
