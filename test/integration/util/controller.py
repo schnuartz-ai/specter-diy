@@ -5,25 +5,36 @@ import socket
 import subprocess
 import os
 import signal
+import tempfile
 
 class TCPSocket:
     def __init__(self, port=8787):
-        self.s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.s.connect(("127.0.0.1", port))
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                self.s = socket.create_connection(("127.0.0.1", port), timeout=1)
+                self.s.settimeout(None)
+                break
+            except (ConnectionRefusedError, socket.timeout):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
     def readline(self, eol=b"\r\n", timeout=3):
         res = b""
-        t0 = time.time()
+        deadline = time.monotonic() + timeout
         while not (eol in res):
-            # timeout
-            if time.time()-t0 > timeout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
+            self.s.settimeout(remaining)
             try:
                 raw = self.s.recv(1000)
+                if not raw:
+                    raise ConnectionError("Simulator closed the connection")
                 res += raw
-            except Exception as e:
-                print(e)
-                time.sleep(0.01)
+            except socket.timeout:
+                break
         return res
 
     def send(self, cmd):
@@ -50,8 +61,11 @@ class SimController:
 
     def start(self):
         print("Starting up...")
+        # A PIPE that nobody drains eventually blocks the simulator while it
+        # logs signing operations. Keep its output without imposing pipe limits.
+        self.output = tempfile.TemporaryFile()
         self.proc = subprocess.Popen("../../bin/micropython_unix simulator.py",
-                                stdout=subprocess.PIPE,
+                                stdout=self.output, stderr=subprocess.STDOUT,
                                 shell=True, preexec_fn=os.setsid)
         time.sleep(1)
 
@@ -82,6 +96,8 @@ class SimController:
             os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
         except ProcessLookupError:
             pass
+        self.proc.wait(timeout=10)
+        self.output.close()
         time.sleep(1)
 
     def query(self, data, commands=[]):

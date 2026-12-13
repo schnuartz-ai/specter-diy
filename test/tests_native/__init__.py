@@ -12,3 +12,4 @@ from .test_sdram_bounds import *
 from .test_host_recovery import *
 from .test_factory_reset import *
 from .test_spiflash_cache import *
+from test_integration_controller import *
