@@ -111,5 +111,6 @@ unsigned defective-QSPI firmware was programmed with readback verification and
 hardware reset. Image `fallback-main.hex` SHA256:
 `912c197a534306e8a690287ee027d771c02d182e7a697ec86563916a058a2975`.
 The main firmware contains the reviewed application code rather than the
-automated board-check boot script. Human visual/touch confirmation is pending.
+automated board-check boot script. The user confirmed that the normal interface
+and touchscreen work, with no reported visible flicker or error message.
 No firmware signing, GitHub posting or merge was performed.
