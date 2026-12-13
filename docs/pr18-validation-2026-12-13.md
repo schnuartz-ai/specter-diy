@@ -71,5 +71,25 @@ frozen manifests in an existing build cached the previous `boot.mpy`; refreshing
 the test boot source corrected the test image. Hardware logging starts at
 115200 baud and changes to 9600 when `platform` initializes its ST-Link UART.
 
-Power-cycle and factory-reset checks are pending. Display update calls and MCU
-memory checks do not prove the user's visible display or touch-confirmation timing.
+Factory reset on the fallback board: passed. Test sentinel files were written to
+`/flash/keystore` and `/flash/qspi`, flushed, and erased through the actual
+`pyb.specter_wipe()` path. After reboot, `specter_take_completed_wipe()` returned
+true, both sentinels and the keystore directory were absent, the new self-test
+counter was 1, and direct SWD readback confirmed `FFFFFFFF FFFFFFFF` in the marker.
+
+Torn-marker hardware fault injection: both `FFFFFFFE` and `00000001` programmed
+into the fallback policy slot at `0x08180004` were recovered correctly after
+reset. For each value, the firmware erased a previously flushed sentinel,
+reported completed recovery, passed its board self-test and fully erased the
+marker again. These tests inject durable partial-record states; they do not
+emulate an analog voltage ramp or a power cut during a physical sector erase.
+
+A cold-start recovery test is prepared: a fresh sentinel was flushed and a
+pending wipe record (`FFFFFFFF 00000000`) was programmed and read back. The MCU
+was left halted BEFORE recovery, waiting for the user to remove all board power.
+Its outcome is pending.
+
+Display update calls and MCU memory checks do not prove the user's visible
+display or touch-confirmation timing. Secure-bootloader operation, a working
+normal-QSPI board, and timed brownouts during actual flash erase/program remain
+outside the hardware evidence collected here.
