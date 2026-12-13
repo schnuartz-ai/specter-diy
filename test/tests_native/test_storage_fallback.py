@@ -456,3 +456,29 @@ class StorageFallbackTest(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("write-protected firmware range", result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_protected_wipe_marker_blocks_assembly_even_with_matching_image(self):
+        import hashlib
+        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            data = b"firmware image"
+            (root / "bin/specter-diy.hex").write_bytes(data)
+            for component in ("startup", "bootloader"):
+                path = root / "bootloader/build/stm32f469disco" / component / "release"
+                path.mkdir(parents=True)
+                (path / (component + ".hex")).touch()
+            for mode in ("0", "1"):
+                (root / "bin/f469-qspi-mode").write_text(
+                    mode + "\n" + hashlib.sha256(data).hexdigest() + "  ./bin/specter-diy.hex\n"
+                )
+                result = subprocess.run(
+                    ["bash", str(script), "assemble"], cwd=tmp,
+                    env=dict(os.environ, F469_DISABLE_QSPI=mode),
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("write-protected firmware range", result.stderr)
+                self.assertFalse((root / "release").exists())

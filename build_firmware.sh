@@ -27,7 +27,7 @@ if [ "$F469_DISABLE_QSPI" = 1 ]; then
   for action in "${ACTIONS[@]}"; do
     case "$action" in
       all|release|sign)
-        echo "Experimental QSPI fallback supports unsigned builds only. Use nobootloader or main bootloader assemble." >&2
+        echo "Experimental QSPI fallback supports unsigned builds only. Use nobootloader for hardware testing." >&2
         exit 1 ;;
     esac
   done
