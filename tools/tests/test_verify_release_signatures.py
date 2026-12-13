@@ -35,6 +35,7 @@ from core.signature import seckey_from_pem, parse_recoverable_sig
 from core.recovery import sign_recoverable
 
 import verify_release_signatures as vrs
+import verify_initial_firmware as vif
 
 _spec = importlib.util.spec_from_file_location(
     "upgrade_generator", os.path.join(BOOTLOADER_TOOLS, "upgrade-generator.py")
@@ -99,8 +100,7 @@ def sign_with(upgrade_bytes, *pem_names, message=None):
 
 def check(upgrade_bytes, provided_count):
     return vrs.check_signatures(
-        upgrade_bytes, TEST_PUBKEYS_C, BOOT_THRESHOLD, MAIN_THRESHOLD,
-        provided_count=provided_count,
+        upgrade_bytes, TEST_PUBKEYS_C, provided_count=provided_count,
     )
 
 
@@ -149,6 +149,60 @@ def mutate_payload(upgrade_bytes):
     struct.pack_into("<I", header, 252, zlib.crc32(header[:252]) & 0xFFFFFFFF)
     data[:256] = header
     return bytes(data)
+
+
+def build_initial_firmware_case(main_version=(1, 10, 5)):
+    boot_payload = (
+        b"BOOT" + b"<memory_map:lebin>" + b"\x04"
+        + struct.pack("<III", vif.EXPECTED_BOOT_SIZE,
+                      vif.EXPECTED_MAIN_BASE, vif.EXPECTED_MAIN_SIZE)
+        + b"</memory_map:lebin>"
+        + b"<version:tag10>%s</version:tag10>" % _ver(1, 2, 0).encode()
+    )
+    main_payload = (
+        b"MAIN" + b"<version:tag10>%s</version:tag10>"
+        % _ver(*main_version).encode()
+    )
+    attributes = {"bl_attr_platform": "stm32f469disco"}
+    sections = [
+        PayloadSection(
+            "boot", boot_payload,
+            {**attributes, "bl_attr_base_addr": vif.EXPECTED_BOOT_BASE},
+        ),
+        PayloadSection(
+            "main", main_payload,
+            {**attributes, "bl_attr_base_addr": vif.EXPECTED_MAIN_BASE},
+        ),
+        SignatureSection(),
+    ]
+    unsigned = io.BytesIO()
+    _ug.write_sections(unsigned, sections)
+    upgrade = sign_with(unsigned.getvalue(), "vend1", "vend2")
+
+    image = bytearray(b"\xff" * (
+        vif.EXPECTED_BOOT_BASE + vif.EXPECTED_BOOT_SIZE - vif.FLASH_BASE
+    ))
+    for section, base, size in (
+        (sections[0], vif.EXPECTED_BOOT_BASE, vif.EXPECTED_BOOT_SIZE),
+        (sections[1], vif.EXPECTED_MAIN_BASE, vif.EXPECTED_MAIN_SIZE),
+    ):
+        offset = base - vif.FLASH_BASE
+        image[offset:offset + len(section.payload)] = section.payload
+        icr = bytearray(struct.pack(
+            "<8I",
+            vif.ICR_MAGIC,
+            vif.ICR_REVISION,
+            section.version,
+            len(section.payload),
+            zlib.crc32(section.payload) & 0xFFFFFFFF,
+            0,
+            0,
+            0,
+        ))
+        struct.pack_into("<I", icr, 28, zlib.crc32(icr[:28]) & 0xFFFFFFFF)
+        icr_offset = base + size - vif.ICR_OFFSET_FROM_SECTION_END - vif.FLASH_BASE
+        image[icr_offset:icr_offset + vif.ICR_SIZE] = icr
+    return upgrade, bytes(image)
 
 
 # --- bootloader upgrade: vendor-only, threshold 2 ---------------------------
@@ -252,9 +306,10 @@ def test_final_package_cli_accepts_valid_and_rejects_bad_signatures():
                     vrs.__file__,
                     "--upgrade", str(final_file),
                     "--pubkeys", TEST_PUBKEYS_C,
-                    "--boot-threshold", str(BOOT_THRESHOLD),
-                    "--main-threshold", str(MAIN_THRESHOLD),
                     "--provided-count", "2",
+                    "--require-bootloader",
+                    "--require-main",
+                    "--expected-version", "1.10.5",
                 ],
                 check=False,
                 capture_output=True,
@@ -268,6 +323,16 @@ def test_release_finalize_workflow_uses_trusted_post_package_gate():
     workflow_path = Path(REPO_ROOT) / ".github/workflows/release-finalize.yml"
     workflow = workflow_path.read_text(encoding="utf-8")
     assert "\n  workflow_dispatch:" not in workflow
+    assert "submodules: recursive" in workflow
+    assert 'trusted/bootloader/keys/production/pubkeys.c" <<\'PY\'' in workflow
+    assert "SIGNING_MESSAGE=" not in workflow
+    assert "--require-bootloader" in workflow
+    assert "--require-main" in workflow
+    assert '--expected-version "$VERSION"' in workflow
+    assert "trusted/tools/verify_initial_firmware.py" in workflow
+    assert '"$RUNNER_TEMP/initial-firmware.sha256"' in workflow
+    assert "path.is_symlink()" in workflow
+    assert "Final release package matches the exact allowlist." in workflow
 
     required_steps = (
         "name: Checkout exact release tag",
@@ -281,11 +346,43 @@ def test_release_finalize_workflow_uses_trusted_post_package_gate():
     assert positions == sorted(positions)
     assert 'build-production-firmware.sh" --prepare' in workflow
     assert '--upgrade "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin"' in workflow
-    assert "Final release package matches the exact allowlist." in workflow
 
     policy = workflow[positions[4]:positions[5]]
     assert "docker run" not in policy
     assert "python3 ./bootloader/tools/" not in policy
+
+
+def test_finalization_verifies_signed_upgrade_and_initial_firmware_end_to_end():
+    upgrade, initial = build_initial_firmware_case()
+    policy = vrs.check_signatures(
+        upgrade, TEST_PUBKEYS_C, provided_count=2,
+        require_bootloader=True, require_main=True,
+        expected_version="1.10.5",
+    )
+    assert policy.ok
+    assert "Initial firmware verified" in vif.verify_initial_firmware(
+        initial, upgrade, "1.10.5",
+    )
+
+    tampered_image = bytearray(initial)
+    main_offset = vif.EXPECTED_MAIN_BASE - vif.FLASH_BASE
+    tampered_image[main_offset] ^= 0x01
+    with pytest.raises(ValueError, match="ICR payload CRC"):
+        vif.verify_initial_firmware(bytes(tampered_image), upgrade, "1.10.5")
+
+    with pytest.raises(ValueError, match="does not match expected"):
+        vif.verify_initial_firmware(initial, upgrade, "1.10.6")
+
+    assert not vrs.check_signatures(
+        append_duplicate_raw_signature(upgrade), TEST_PUBKEYS_C,
+        provided_count=2, require_bootloader=True, require_main=True,
+        expected_version="1.10.5",
+    ).ok
+    assert not vrs.check_signatures(
+        mutate_signature(upgrade), TEST_PUBKEYS_C,
+        provided_count=2, require_bootloader=True, require_main=True,
+        expected_version="1.10.5",
+    ).ok
 
 
 # --- main-firmware-only upgrade: vendor OR maintainer, threshold 3 ----------
@@ -303,19 +400,43 @@ def test_main_only_below_threshold_rejected():
 # --- key set / threshold invariants (mirror validate_pubkey_set) -----------
 def test_zero_bootloader_threshold_rejected():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
-    res = vrs.check_signatures(u, TEST_PUBKEYS_C, 0, MAIN_THRESHOLD, provided_count=2)
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "pubkeys.c"
+        content = Path(TEST_PUBKEYS_C).read_text(encoding="utf-8")
+        path.write_text(content.replace(
+            ".bootloader_sig_threshold = 2",
+            ".bootloader_sig_threshold = 0",
+            1,
+        ), encoding="utf-8")
+        res = vrs.check_signatures(u, str(path), provided_count=2)
     assert not res.ok and "invalid key set" in res.reason
 
 
 def test_bootloader_threshold_above_vendor_key_count_rejected():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
-    res = vrs.check_signatures(u, TEST_PUBKEYS_C, 999, MAIN_THRESHOLD, provided_count=2)
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "pubkeys.c"
+        content = Path(TEST_PUBKEYS_C).read_text(encoding="utf-8")
+        path.write_text(content.replace(
+            ".bootloader_sig_threshold = 2",
+            ".bootloader_sig_threshold = 999",
+            1,
+        ), encoding="utf-8")
+        res = vrs.check_signatures(u, str(path), provided_count=2)
     assert not res.ok and "invalid key set" in res.reason
 
 
 def test_zero_main_threshold_rejected():
     u = sign_with(build_unsigned(with_boot=False), "maint1", "maint2", "vend1")
-    res = vrs.check_signatures(u, TEST_PUBKEYS_C, BOOT_THRESHOLD, 0, provided_count=3)
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "pubkeys.c"
+        content = Path(TEST_PUBKEYS_C).read_text(encoding="utf-8")
+        path.write_text(content.replace(
+            ".main_fw_sig_threshold = 3",
+            ".main_fw_sig_threshold = 0",
+            1,
+        ), encoding="utf-8")
+        res = vrs.check_signatures(u, str(path), provided_count=3)
     assert not res.ok and "invalid key set" in res.reason
 
 
@@ -324,5 +445,23 @@ def test_production_thresholds_are_valid():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
     # production is 2-of-4 vendor / 2-of-8 vendor+maintainer -> key set is valid,
     # so this must fail on the signatures (test keys), not on "invalid key set".
-    res = vrs.check_signatures(u, prod, 2, 2, provided_count=2)
+    res = vrs.check_signatures(u, prod, provided_count=2)
     assert "invalid key set" not in res.reason
+
+
+def test_final_policy_rejects_wrong_expected_version_and_missing_sections():
+    signed_main_only = sign_with(
+        build_unsigned(with_boot=False), "vend1", "vend2", "maint1",
+    )
+    wrong_version = vrs.check_signatures(
+        signed_main_only, TEST_PUBKEYS_C, provided_count=3,
+        require_main=True, expected_version="1.10.6",
+    )
+    assert not wrong_version.ok and "does not match expected" in wrong_version.reason
+
+    missing_boot = vrs.check_signatures(
+        signed_main_only, TEST_PUBKEYS_C, provided_count=3,
+        require_bootloader=True, require_main=True,
+        expected_version="1.10.5",
+    )
+    assert not missing_boot.ok and "missing the required bootloader" in missing_boot.reason

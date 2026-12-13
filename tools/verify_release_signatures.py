@@ -20,8 +20,6 @@ Usage:
     python3 tools/verify_release_signatures.py \
         --upgrade release/specter_upgrade.bin \
         --pubkeys bootloader/keys/production/pubkeys.c \
-        --boot-threshold 2 \
-        --main-threshold 2 \
         --provided-count 2
 
 Exit code 0 = policy satisfied, non-zero = rejected (reason on stdout).
@@ -31,6 +29,7 @@ import argparse
 import io
 import importlib.util
 import os
+import re
 import struct
 import sys
 
@@ -106,12 +105,36 @@ def raw_signature_fingerprints(upgrade_bytes):
     return fingerprints
 
 
-def check_signatures(upgrade_bytes, pubkeys_c_path, boot_threshold,
-                     main_threshold, provided_count=None):
+def thresholds_from_pubkeys(pubkeys_c_path):
+    """Read both production thresholds from the authoritative key-set source."""
+    with open(pubkeys_c_path, encoding="utf-8") as source:
+        content = source.read()
+
+    thresholds = {}
+    for field in ("bootloader_sig_threshold", "main_fw_sig_threshold"):
+        matches = re.findall(
+            rf"(?m)^\s*\.{field}\s*=\s*([0-9]+)\s*(?:,|}})\s*;?\s*$",
+            content,
+        )
+        if len(matches) != 1:
+            raise ValueError(f"expected exactly one {field} initializer")
+        thresholds[field] = int(matches[0])
+    return thresholds["bootloader_sig_threshold"], thresholds["main_fw_sig_threshold"]
+
+
+def check_signatures(upgrade_bytes, pubkeys_c_path, provided_count=None,
+                     require_bootloader=False, require_main=False,
+                     expected_version=None):
     """Return a PolicyResult for an already-signed upgrade file (bytes)."""
     info = get_pubkey_info(pubkeys_c_path)
     vendor = {bytes.fromhex(fp): (owner, pk) for owner, fp, pk in info["vendor"]}
     maint = {bytes.fromhex(fp): (owner, pk) for owner, fp, pk in info["maintainer"]}
+
+    try:
+        boot_threshold, main_threshold = thresholds_from_pubkeys(pubkeys_c_path)
+    except (OSError, ValueError) as exc:
+        return PolicyResult(False, f"invalid trusted key policy: {exc}",
+                            [], False, 0)
 
     # Mirror the on-device validate_pubkey_set(): a threshold must be >= 1 and
     # must not exceed the number of keys that can ever satisfy it. Otherwise the
@@ -146,11 +169,40 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, boot_threshold,
         return PolicyResult(False, "signature section contains a duplicate raw signer record",
                             [], False, 0)
 
-    sections = load_sections(io.BytesIO(upgrade_bytes))
-    payload_sections, sig_section = parse_sections(sections)
+    try:
+        sections = load_sections(io.BytesIO(upgrade_bytes))
+        payload_sections, sig_section = parse_sections(sections)
+    except Exception as exc:
+        return PolicyResult(False, f"malformed upgrade sections: {exc}",
+                            [], False, 0)
     if sig_section is None:
         return PolicyResult(False, "upgrade file has no signature section",
                             [], False, 0)
+
+    names = [section.name for section in payload_sections]
+    if len(names) != len(set(names)):
+        return PolicyResult(False, "upgrade file contains duplicate payload sections",
+                            [], False, 0)
+    if require_bootloader and "boot" not in names:
+        return PolicyResult(False, "upgrade is missing the required bootloader section",
+                            [], True, boot_threshold)
+    if require_main and "main" not in names:
+        return PolicyResult(False, "upgrade is missing the required main firmware section",
+                            [], False, main_threshold)
+    if require_bootloader and require_main and set(names) != {"boot", "main"}:
+        return PolicyResult(
+            False, "upgrade must contain exactly one bootloader and one main firmware section",
+            [], False, 0,
+        )
+    if expected_version is not None:
+        main_sections = [section for section in payload_sections if section.name == "main"]
+        if len(main_sections) != 1 or main_sections[0].version_str != expected_version:
+            actual = main_sections[0].version_str if len(main_sections) == 1 else "(missing)"
+            return PolicyResult(
+                False,
+                f"main firmware version {actual} does not match expected {expected_version}",
+                [], False, main_threshold,
+            )
 
     message = make_signature_message(payload_sections)
     is_bootloader = any(s.name == "boot" for s in payload_sections)
@@ -221,18 +273,28 @@ def main(argv=None):
                     help="path to the signed upgrade file")
     ap.add_argument("--pubkeys", required=True,
                     help="path to the production pubkeys.c")
-    ap.add_argument("--boot-threshold", type=int, required=True)
-    ap.add_argument("--main-threshold", type=int, required=True)
     ap.add_argument("--provided-count", type=int, default=None,
                     help="number of signatures that were imported; if given, "
                          "must equal the number of serialized signature records")
+    ap.add_argument("--require-bootloader", action="store_true",
+                    help="reject upgrades without exactly one bootloader payload")
+    ap.add_argument("--require-main", action="store_true",
+                    help="reject upgrades without exactly one main firmware payload")
+    ap.add_argument("--expected-version",
+                    help="require the main firmware payload to have this version")
     args = ap.parse_args(argv)
 
     with open(args.upgrade, "rb") as fh:
         upgrade_bytes = fh.read()
 
-    res = check_signatures(upgrade_bytes, args.pubkeys, args.boot_threshold,
-                           args.main_threshold, args.provided_count)
+    res = check_signatures(
+        upgrade_bytes,
+        args.pubkeys,
+        provided_count=args.provided_count,
+        require_bootloader=args.require_bootloader,
+        require_main=args.require_main,
+        expected_version=args.expected_version,
+    )
 
     kind = "bootloader" if res.is_bootloader else "main-firmware"
     print(f"upgrade type       : {kind}")
