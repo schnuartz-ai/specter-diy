@@ -29,7 +29,7 @@ class FlashKeyStoreTest(TestCase):
         init_keystore(ks)
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
         self.assertTrue("secret" in files)
-        self.assertTrue("pin" in files)
+        self.assertTrue("pin_state" in files)
         self.assertEqual(ks.is_pin_set, False)
         self.assertEqual(ks.pin_attempts_left, ks.pin_attempts_max)
         self.assertTrue(ks.pin_attempts_left is not None)
@@ -41,7 +41,7 @@ class FlashKeyStoreTest(TestCase):
         init_keystore(ks)
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
         self.assertTrue("secret" in files)
-        self.assertTrue("pin" in files)
+        self.assertTrue("pin_state" in files)
         # now change secret value
         with open(TEST_DIR+"/secret", "wb") as f:
             # a different value
@@ -53,7 +53,7 @@ class FlashKeyStoreTest(TestCase):
         # Only the firmware's persistent reset path may erase these files.
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
         self.assertTrue("secret" in files)
-        self.assertTrue("pin" in files)
+        self.assertTrue("pin_state" in files)
 
     def test_pin_verification(self):
         """Correct PIN unlocks, incorrect PIN is rejected (L6 constant-time comparison)"""
@@ -90,13 +90,13 @@ class FlashKeyStoreTest(TestCase):
         ks = self.get_keystore()
         init_keystore(ks)
         # load signed pin state
-        with open(TEST_DIR+"/pin", "rb") as f:
+        with open(TEST_DIR+"/pin_state", "rb") as f:
             # a different value
             content = f.read()
         # set invalid value
         content = content[1:] + b"1"
         # write new state
-        with open(TEST_DIR+"/pin", "wb") as f:
+        with open(TEST_DIR+"/pin_state", "wb") as f:
             # a different value
             f.write(content)
         ks = FlashKeyStore()
@@ -106,7 +106,7 @@ class FlashKeyStoreTest(TestCase):
         # Only the firmware's persistent reset path may erase these files.
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
         self.assertTrue("secret" in files)
-        self.assertTrue("pin" in files)
+        self.assertTrue("pin_state" in files)
 
     def test_missing_secret_does_not_reinitialize_existing_keystore(self):
         ks = self.get_keystore()
@@ -119,23 +119,23 @@ class FlashKeyStoreTest(TestCase):
     def test_missing_pin_does_not_reinitialize_existing_encryption_secret(self):
         ks = self.get_keystore()
         init_keystore(ks)
+        os.remove(TEST_DIR + "/pin_state")
         with open(TEST_DIR + "/enc_secret", "wb") as f:
             f.write(b"existing state")
-        os.remove(TEST_DIR + "/pin")
         with self.assertRaises(platform.CriticalErrorWipeImmediately):
             init_keystore(FlashKeyStore())
-        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin"))
+        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin_state"))
 
     def test_missing_pin_write_readback_is_not_first_boot(self):
         ks = self.get_keystore()
         init_keystore(ks)
         original = ks.save_aead
         def drop_pin(path, *args, **kwargs):
-            if path == TEST_DIR + "/pin":
+            if path == TEST_DIR + "/pin_state":
                 os.remove(path)
             else:
                 return original(path, *args, **kwargs)
         ks.save_aead = drop_pin
         with self.assertRaises(platform.CriticalErrorWipeImmediately):
             ks.save_state()
-        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin"))
+        self.assertFalse(platform.path_exists_strict(TEST_DIR + "/pin_state"))

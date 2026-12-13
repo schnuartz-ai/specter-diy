@@ -12,7 +12,8 @@ The device uses three persistent storage areas, plus one volatile one:
 - **Internal Flash** (`/flash`) — keystore secrets, PIN state, saved
   mnemonics, network selection
 - **QSPI Flash** (`/qspi`) — wallet data, host settings and global settings.
-  An explicitly selected defective-board build instead uses `/flash/qspi`.
+  Firmware refuses to build with an internal-flash QSPI fallback because it
+  would share erase sectors with the keystore.
 - **SD Card** (`/sd`) — optional mnemonic backups, exported files
 - **SDRAM ramdisk** (`/sdram`, volatile) — temporary storage for untrusted
   host data (e.g. PSBTs being processed); gone at power-off, never
@@ -46,8 +47,8 @@ stored — computed fresh each time you type your PIN.
 | Data | Path | Format | Protection |
 |------|------|--------|------------|
 | Device secret | `/flash/keystore/secret` | 32 raw bytes | None (relies on MCU readout protection) |
-| PIN state | `/flash/keystore/pin` | JSON: `{"pin": hex, "pin_attempts_max": N, "pin_attempts_left": N}` | AEAD with device secret |
-| Encryption secret | `/flash/keystore/enc_secret` | 32 random bytes | AEAD with PIN-derived key |
+| PIN and retry state | `/flash/keystore/pin_state` | One AEAD record containing PIN hash, retry counter, and encrypted data key | AEAD with device secret; transactional replacement with backup recovery |
+| Encryption secret | Inside `pin_state` | 32 random bytes encrypted with PIN-derived key | Ciphertext is atomically committed with the PIN hash and retry counter |
 | Saved mnemonics ("reckless" mode) | `/flash/keystore/reckless.<name>` | Mnemonic string | AEAD with encryption secret |
 | Network selection | `/flash/network` | Plain text, e.g. `main`, `test`, `liquidv1` | None |
 
@@ -56,27 +57,20 @@ The PIN itself is stored as an HMAC-SHA256 keyed with
 brute-forced offline. The encryption secret (`enc_secret`) is a random key
 used to encrypt saved mnemonics and SD-card key backups; it is itself
 encrypted with `pin_secret = tagged_hash("pin", secret + pin)`, derived
-from both the device secret and your PIN — so changing your PIN only
-requires re-encrypting this one key.
+from both the device secret and your PIN. PIN changes replace the hash,
+attempt counter, and rewrapped encryption secret in a single authenticated
+state transaction. Existing split `pin` and `enc_secret` files are migrated
+only after the combined state is synced and read back.
 
 ## QSPI Flash (`/qspi`)
 
-Production builds use the physical QSPI device. For testing on a board with
-defective QSPI, opt in with `F469_DISABLE_QSPI=1`.
-`build_firmware.sh` puts these experimental images in `release/defective-qspi`.
-Export or migrate data from the physical device before switching policies.
-The experimental firmware leaves that device untouched. Use
-`nobootloader` for unsigned hardware testing. Secure-bootloader packaging is
-currently blocked because the proposed reset marker lies in the existing
-bootloader's write-protected firmware range. Neither mode may be signed
-until that compatibility issue is resolved and tested.
+Production builds use the physical QSPI device. There is no internal-flash
+fallback build; the firmware build rejects `F469_DISABLE_QSPI=1`. The secure
+bootloader reserves sector 20 at `0x08180000` for the wipe record and ends the
+signed, write-protected firmware range immediately before it. This keeps wipe
+recovery metadata out of the signed image. The SDRAM ramdisk is volatile.
 
-Application writes in the fallback share the internal FAT filesystem with the
-keystore. The 16 KiB margin only budgets free space. Both types of data are
-exposed to the same filesystem failures and flash erase interruptions.
-The SDRAM ramdisk is volatile temporary storage.
-
-Encrypted files on both application-storage paths use a synced temporary
+Encrypted files on QSPI use a synced temporary
 file and retain the authenticated previous file until replacement. This
 covers interrupted file replacements while the filesystem remains readable.
 With an authenticated current file, recovery compares stale `.tmp` and `.bak`
@@ -198,4 +192,4 @@ when the files are loaded.
 
 ### Interrupted FAT transactions
 
-If recovery leaves potentially cross-linked FAT entries, the firmware preserves them instead of reusing or recursively deleting them. Export readable application data and use a factory reset to reclaim the affected storage. A numbered backup is recognized, but multiple competing backup versions are treated as ambiguous rather than restoring an older security policy. The 16 KiB reserve in the unsigned defective-QSPI build is a logical allocation budget, not physical isolation from the keystore: an internal flash sector failure can affect both namespaces. This build remains experimental and is not suitable for production signing until partition-level isolation or hardware-qualified equivalent protection exists.
+If recovery leaves potentially cross-linked FAT entries, the firmware preserves them instead of reusing or recursively deleting them. Export readable application data and use a factory reset to reclaim the affected storage. A numbered backup is recognized, but multiple competing backup versions are treated as ambiguous rather than restoring an older security policy.

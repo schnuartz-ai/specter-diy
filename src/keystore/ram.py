@@ -116,6 +116,12 @@ class RAMKeyStore(KeyStore):
             return True
         return True
 
+    def _uses_transactional_aead_storage(self, path):
+        """Use recoverable replacement for wallet files and PIN state."""
+        if self.path is not None and path == self.path + "/pin_state":
+            return True
+        return platform.is_app_storage_path(path)
+
     def _remove_distinct_aead_sidecars(self, path, suffix):
         # Compare against every name involved in this transaction, not just
         # the current file. Two old sidecars can alias each other as well.
@@ -172,7 +178,7 @@ class RAMKeyStore(KeyStore):
         if key is None:
             raise KeyStoreError("Pass the key please")
         d = aead_encrypt(key, adata, plaintext)
-        if platform.is_app_storage_path(path):
+        if self._uses_transactional_aead_storage(path):
             self._recover_aead_replacement(path, key)
             if self._aead_file_exists(path):
                 # Do not replace an unreadable current file. Besides failing
@@ -183,8 +189,6 @@ class RAMKeyStore(KeyStore):
             backup = None
             if self._aead_file_exists(path):
                 backup = self._reserve_aead_sidecar(path, ".bak")
-            if platform.is_qspi_path(path):
-                platform.ensure_qspi_space(len(d))
             with open(temporary, "wb") as f:
                 if f.write(d) != len(d):
                     raise OSError(28)  # ENOSPC / short FAT write
@@ -216,7 +220,8 @@ class RAMKeyStore(KeyStore):
             key = self.idkey
         if key is None:
             raise KeyStoreError("Pass the key please")
-        if platform.is_app_storage_path(path) and not self._aead_file_exists(path):
+        if (self._uses_transactional_aead_storage(path) and
+                not self._aead_file_exists(path)):
             backups = self._aead_sidecar_paths(path, ".bak")
             if len(backups) > 1:
                 raise KeyStoreError("Ambiguous storage backups")

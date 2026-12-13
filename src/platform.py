@@ -4,17 +4,12 @@ import os
 import pyb
 
 simulator = (sys.platform in ["linux", "darwin"])
-FLASH_QSPI_RESERVE_BYTES = 16 * 1024
-
-
 # Build metadata injected at boot time. Defaults represent the minimum
 # information we can know without platform-specific boot scripts.
-bootloader_locked = None
 build_type = "unknown"
 
 if simulator:
     build_type = "unix"
-    bootloader_locked = False
 
 try:
     import config
@@ -44,19 +39,6 @@ class CriticalErrorWipeImmediately(Exception):
 
 
 def maybe_mkdir(path):
-    # Check before allocating a directory or growing its parent on the shared
-    # internal-flash fallback. Existing directories need no new allocation.
-    if is_qspi_path(path):
-        try:
-            os.stat(path)
-            return
-        except OSError as e:
-            if not e.args or e.args[0] != 2:  # ENOENT
-                raise
-            ensure_qspi_space(1)
-        os.mkdir(path)
-        os.sync()
-        return
     try:
         os.mkdir(path)
     except:
@@ -129,39 +111,16 @@ class SDCard:
 
 def fpath(fname):
     """A small function to avoid % storage_root everywhere"""
-    # Only the explicitly configured defective-board firmware may redirect
-    # QSPI. A mount failure on a normal build must remain visible.
+    # A missing QSPI mount must remain visible; never alias wallet data to the
+    # internal flash that holds the keystore.
     if not simulator and (fname == "/qspi" or fname.startswith("/qspi/")):
-        if qspi_disabled():
-            fname = "/flash/qspi" + fname[5:]
-        else:
-            os.stat("/qspi")
+        os.stat("/qspi")
     return "%s%s" % (config.storage_root, fname)
-
-
-def is_qspi_path(path):
-    """Return whether path belongs to the limited QSPI replacement area."""
-    return (not simulator and
-            (path == "/flash/qspi" or path.startswith("/flash/qspi/")))
 
 
 def is_app_storage_path(path):
     qspi = fpath("/qspi") if simulator else "/qspi"
-    return is_qspi_path(path) or path == qspi or path.startswith(qspi + "/")
-
-
-def ensure_qspi_space(required_bytes):
-    """Budget space for keystore writes on the shared FAT volume."""
-    if simulator or required_bytes <= 0:
-        return
-    stats = os.statvfs("/flash")
-    block_size = stats[0]
-    free_bytes = block_size * stats[3]
-    # Round up the file allocation and budget two additional filesystem
-    # blocks for a directory entry, parent growth and allocation metadata.
-    allocation = ((required_bytes + block_size - 1) // block_size + 2) * block_size
-    if free_bytes < FLASH_QSPI_RESERVE_BYTES + allocation:
-        raise OSError(28)  # ENOSPC
+    return path == qspi or path.startswith(qspi + "/")
 
 
 if simulator:
@@ -214,10 +173,12 @@ def get_version() -> str:
 
 
 def get_bootloader_lock_status() -> str:
-    if bootloader_locked is True:
-        return "locked"
-    if bootloader_locked is False:
-        return "unlocked"
+    """Return unknown until the hardware exposes a verifiable lock state.
+
+    Boot mode and flash write-protection option bytes do not prove that the
+    secure bootloader's integrity checks are enabled, so neither is used as a
+    proxy for this status.
+    """
     return "unknown"
 
 
@@ -274,17 +235,18 @@ def get_flash_write_protection_status() -> str:
     except Exception:
         return "unknown"
 
-    lower = (option_control >> 16) & 0xFFFF
-    upper = 0xFFFF
+    # F469 has 12 sectors in each flash bank. The nWRP fields use 1 for an
+    # unprotected sector and occupy bits 27:16 in both option-control words.
+    bank1_nwrp = (option_control >> 16) & 0xFFF
+    try:
+        option_control_1 = stm.mem32[0x40023C18]
+    except Exception:
+        # Without the second bank's option bytes, a complete status cannot be
+        # reported safely as disabled.
+        return "unknown"
+    bank2_nwrp = (option_control_1 >> 16) & 0xFFF
 
-    if stm is not None:
-        try:
-            option_control_1 = stm.mem32[0x40023C18]
-            upper = option_control_1 & 0xFFFF
-        except Exception:
-            pass
-
-    if lower == 0xFFFF and upper == 0xFFFF:
+    if bank1_nwrp == 0xFFF and bank2_nwrp == 0xFFF:
         return "disabled"
     return "enabled"
 
@@ -464,10 +426,6 @@ def reboot():
         sys.exit()
     else:
         pyb.hard_reset()
-
-
-def qspi_disabled():
-    return not simulator and bool(getattr(pyb, "f469_qspi_disabled", 0))
 
 
 def take_completed_wipe():

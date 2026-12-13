@@ -57,8 +57,6 @@ class App(BaseApp):
 
     def set_label(self, label):
         try:
-            if platform.is_qspi_path(self.path):
-                platform.ensure_qspi_space(len(label.encode()))
             with open(self.path + "/label", "w") as f:
                 f.write(label)
         except Exception:

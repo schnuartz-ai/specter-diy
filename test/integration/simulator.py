@@ -10,8 +10,10 @@ sys.path.append('../../f469-disco/libs/unix')
 sys.path.append('../../f469-disco/usermods/udisplay_f469/display_unixport')
 
 # make sure USB is enabled
-from specter import Specter
-Specter.usb = True
+from hosts.usb import USBHost
+# The integration controller connects over the simulator's USB TCP socket.
+# Enable that host only in this test harness; production still starts disabled.
+USBHost.DEFAULT_SETTINGS = {"enabled": True}
 
 import main
 # run on the regtest

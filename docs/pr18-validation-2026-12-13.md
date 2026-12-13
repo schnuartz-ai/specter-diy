@@ -3,12 +3,19 @@
 Target: `Schnuartz/specter-diy#18`, reviewed with the follow-up fixes from
 `schnuartz-ai/specter-diy#16` (`f6ad0479bf6776b560b79e48bcd8c28e6135a6fd`).
 
-Pinned dependencies:
+Baseline dependency revisions before the follow-up fixes:
 
 - f469-disco: `9877c2132e814b871315bad632af2eb0c123893e`
 - MicroPython: `2b9abb309c7fc77bad5722bc649ba2aa146684b3`
 - embit: `eb6104fd85d3becabba628756cd5e1b75619f3a1`
 - bootloader: `b97192322c32f3fc54a93c2049b800e9c21f27c0`
+
+Follow-up fork revisions used by the fixes:
+
+- f469-disco: `b67c3eb2ed727c23c02bfd715688e70ef7e00fcc`
+- MicroPython: `2d24e695bfaf882646fd02f5dd07560081420075`
+- bootloader: `adcdec7ce19d09a44cc4ef50ca973007da8a2e9f` (version 1.0.3)
+- embit: `eb6104fd85d3becabba628756cd5e1b75619f3a1`
 
 Confirmed results:
 
@@ -28,12 +35,21 @@ Hardware authorization: user confirmed this is a disposable test device and
 explicitly permitted firmware flashing and irreversible deletion of test data.
 The backup may contain wallet data and must never be published or committed.
 
-Known release blockers remain: wipe-marker conflict with the secure bootloader's
-protected/signed firmware range, and lack of physical keystore isolation in the
-experimental defective-QSPI fallback. Unit tests do not resolve these design
-issues or prove tolerance to real brownouts. The attached board currently has
-legacy firmware bytes in the future wipe-record sector at `0x08180000`; upgrading
-must account for that pre-existing sector content.
+The follow-up code branch addresses the two storage-layout blockers: sector 20
+is outside the signed/write-protected application range, and the internal-flash
+QSPI fallback has been removed. The bootloader is versioned as 1.0.3 so an
+existing 1.0.2 installation can accept the updated map. PIN and encrypted data
+key changes now share one authenticated transaction.
+
+Hardware and release validation are still incomplete. The board has not run
+this updated secure bootloader; the attached board's normal-QSPI firmware
+previously halted before application startup. The earlier flash backup noted
+legacy bytes in the future marker region. A later completed-wipe readback showed
+both marker words erased, but did not validate upgrading from that earlier image
+or prove the whole sector blank. Do not treat the older hardware run as evidence
+for this branch. Real power loss during sector erase/program, secure-boot and
+write-protection operation, display/touch timing under faults, and Liquid proof
+and QR animation remain untested.
 
 Additional completed checks:
 
@@ -99,12 +115,65 @@ display or touch-confirmation timing. Secure-bootloader operation, a working
 normal-QSPI board, and timed brownouts during actual flash erase/program remain
 outside the hardware evidence collected here.
 
-Additional existing status-reporting caveat: `boot/main/boot.py` hardcodes
-`platform.bootloader_locked = True`, including for the unsigned no-bootloader
-image used here. That field is not evidence of secure boot. SWD option-byte
-readback showed no active protection on this test board; its firmware boot-mode
-and flash-protection fields must be considered separately. This should be
-corrected before presenting an unsigned image as a protected wallet firmware.
+Follow-up status-reporting fixes in the local working tree:
+
+- Removed the hardcoded bootloader lock values from both normal and debug boot.
+  The lock status now stays `unknown` because the current firmware has no
+  verifiable secure-boot attestation source.
+- Corrected F469 write-protection reporting to check the 12 nWRP bits in both
+  flash banks. If bank 2's option bytes cannot be read, the status is `unknown`.
+- Added five regression cases for unprotected/protected banks, an unreadable
+  register, simulator status and the unknown bootloader-lock state. The full
+  native suite passed with 116 tests after these changes.
+
+Follow-up fixes implemented and validated in this follow-up branch:
+
+- Reserve sector 20 at `0x08180000` outside the signed firmware range by
+  aligning the bootloader memory map and MicroPython linker boundary. The
+  firmware range is 1408 KiB from `0x08020000`; firmware and bootloader linked
+  successfully, and the unsigned upgrade package assembled with test keys.
+- Remove the internal-flash QSPI fallback from build and application routing.
+  This avoids sharing erase sectors with the keystore; devices with failed QSPI
+  cannot use this firmware until their QSPI storage is repaired.
+- Store the PIN hash, retry counter, and PIN-encrypted data key in one
+  authenticated transactional record. Existing split PIN files are migrated
+  after readback verification. Missing state after initialization fails closed.
+- Accept a correct PIN on the tenth attempt while wiping after an incorrect
+  tenth attempt.
+- Report bootloader-lock status as unknown without attestation and read the
+  F469 write-protection state from both flash banks.
+- Repair the simulator/Bitcoin Core integration harness so the USB host and
+  regtest daemon are started explicitly, with bounded RPC readiness and quiet
+  process output.
+
+Code-level validation on this branch:
+
+| Suite | Result |
+|---|---:|
+| Native Specter tests, including storage fault injection | 119/119 |
+| MicroPython application tests and frozen-import smoke test | 36/36 |
+| embit tests (Bitcoin, Liquid and PSET unit coverage) | 112/112 |
+| Bitcoin Core regtest signing integration | 16/16 |
+| f469-disco tests | 29/29 |
+| Bootloader unit tests | 28 cases, 91,389 assertions |
+| F469 firmware and bootloader link | Passed with installed GCC 13.2 |
+| Initial and unsigned 1.0.3 upgrade package assembly | Passed with test keys |
+
+The bootloader build needed `-Wno-error=array-parameter` for the installed GCC
+13.2 because the existing SHA2 source has parameter-bound warnings; no source
+warning was suppressed in the repository. The exact release Docker build remains
+unverified: the container could not download the pinned ARM GCC 9 toolchain
+because the local TLS certificate chain rejected the download. The standard
+application firmware linked at 1,395,624 bytes of text and 2,560 bytes of data,
+within the 1408 KiB signed range.
+
+Hardware results above belong to the earlier fallback firmware image, not this
+QSPI-only code branch. Secure-boot operation and write protection were not
+verified on the board; its normal-QSPI firmware previously halted before app
+startup. The physical board also has not had a controlled power cut during an
+actual erase/program operation, and display/touch confirmation timing under
+fault conditions and Liquid proof/QR animation remain untested. The linked
+artifacts are unsigned and were not flashed.
 
 Final board state: the test sentinel was removed and the normal-interface,
 unsigned defective-QSPI firmware was programmed with readback verification and
@@ -113,4 +182,5 @@ hardware reset. Image `fallback-main.hex` SHA256:
 The main firmware contains the reviewed application code rather than the
 automated board-check boot script. The user confirmed that the normal interface
 and touchscreen work, with no reported visible flicker or error message.
-No firmware signing, GitHub posting or merge was performed.
+No firmware signing or merge was performed. The validation report was posted
+to PR #18 as a comment using the authorized `schnuartz-ai` account.

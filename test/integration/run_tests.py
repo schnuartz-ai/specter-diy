@@ -12,13 +12,14 @@ from util.controller import sim, core
 import unittest
 
 def main():
-    # core.start() # start Bitcoin Core on regtest
     sim.start() # start simulator
     try:
         sim.load() # unlock, load mnemonic etc
+        core.start() # start Bitcoin Core on regtest
         unittest.main('tests')
     finally:
-        # core.shutdown()
+        if core.proc is not None:
+            core.shutdown()
         sim.shutdown()
 
 if __name__ == '__main__':

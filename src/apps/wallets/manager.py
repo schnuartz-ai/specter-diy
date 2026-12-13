@@ -817,9 +817,6 @@ class WalletManager(BaseApp):
         if self._path_exists(staging_path):
             raise WalletError("Wallet creation is already pending")
 
-        if platform.is_qspi_path(final_path):
-            platform.ensure_qspi_space(len(str(wallet.descriptor).encode()) + 512)
-
         os.mkdir(staging_path)
         publishing_wallet = False
         try:

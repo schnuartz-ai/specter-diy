@@ -166,28 +166,23 @@ enabling readout protection (see "Readout and write protection").
 Brute-force protection is enforced on the device:
 
 - At most **10 PIN attempts** are allowed; afterwards the device wipes
-  itself. Note: in the current implementation the attempt counter is
-  decremented and persisted *before* the PIN is checked, so the 10th
-  attempt already triggers the wipe without verifying the PIN first —
-  effectively 9 verification attempts instead of the intended 10 (fail-safe
-  direction; a correct PIN entered on the 10th attempt still wipes).
+  itself. The retry counter is persisted before checking the PIN. A correct
+  PIN on attempt 10 is accepted; an incorrect PIN on attempt 10 triggers the
+  wipe.
 - The PIN check is an HMAC keyed with the internal secret, so the PIN
   cannot be brute-forced offline from flash contents alone.
-- The PIN state file is authenticated; tampering with it triggers a wipe
-  as well.
+- The authenticated `pin_state` file contains the PIN hash, retry counter, and
+  PIN-encrypted data key. These values are replaced as one recoverable
+  transaction, including during PIN changes. Legacy split state is migrated
+  only after the combined record is durable and verified.
 - Factory reset records its intent in a reserved MCU flash sector and restarts.
   Startup verifies the storage overwrite and recreates the filesystems before
   it clears the marker. If storage recovery stops, the red LED stays lit.
-  A non-erased marker, including a torn marker, retries the wipe on the
-  next power cycle when only the current QSPI policy slot is set. An
-  opposite or ambiguous policy fails closed. On success the first startup
-  reports whether QSPI was included. About this device identifies the
-  experimental internal-flash-only mode.
-  **Release blocker:** the current secure bootloader write-protects the
-  entire main firmware range, including sector 20 where this marker is
-  located. The release script refuses assembly and signing until a
-  compatible writable marker location is defined and tested; do not
-  disable firmware write protection as a workaround.
+  A non-erased marker, including a torn marker, retries the wipe on the next
+  power cycle. Sector 20 at `0x08180000` is reserved for that record; the
+  secure bootloader's signed and write-protected firmware range ends at this
+  sector boundary. The release package and bootloader map must use the same
+  boundary. Hardware validation with the secure bootloader is still required.
 - The wipe overwrites the internal flash filesystem and the enabled QSPI
   filesystem. The smartcard is unaffected and relies on its own attempt counter.
   It bricks
@@ -195,6 +190,9 @@ Brute-force protection is enforced on the device:
   encrypted form, wiping the device makes the card's data permanently
   inaccessible anyway, because the card-encryption key is derived from
   the device secret that was just destroyed.
+
+An internal-flash QSPI fallback is not supported. The build rejects that mode
+because its application and keystore data would share flash erase sectors.
 
 Two more properties of the PIN check are worth knowing:
 

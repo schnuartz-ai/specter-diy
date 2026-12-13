@@ -12,6 +12,7 @@ from binascii import hexlify, unhexlify
 from rng import get_random_bytes
 from embit import ec, bip39, bip32
 from helpers import tagged_hash, consteq
+from helpers import aead_encrypt, aead_decrypt
 from gui.screens import Alert, PinScreen, Menu, MnemonicScreen, InputScreen
 
 
@@ -42,34 +43,100 @@ class FlashKeyStore(RAMKeyStore):
         self.pin = None
         self._pin_attempts_max = 10
         self._pin_attempts_left = 10
+        # Only the boot that created the device secret may initialize a
+        # missing PIN state. Once persisted, a missing state is corruption.
+        self._secret_created_this_boot = False
         # PIN secret derived from PIN and internal secret
         # tagged_hash("pin", self.secret+pin.encode())
         self.pin_secret = None
+        # The PIN hash, retry counter and PIN-encrypted data key are committed
+        # together in one authenticated state file.
+        self._enc_secret_ciphertext = None
 
     def load_state(self):
-        """Verify file and load PIN state from it"""
-        # If PIN file doesn't exist - create it
-        # This can happen if the device was initialized with the smartcard
+        """Load one atomic PIN/key state, migrating the legacy two-file form."""
+        state_path = self.path + "/pin_state"
         try:
-            if not platform.path_exists_strict(self.path + "/pin"):
-                # Switching from a smartcard may legitimately create a PIN,
-                # but an existing internal encryption secret or seed must
-                # never be mistaken for an uninitialized keystore.
-                if (platform.path_exists_strict(self.path + "/enc_secret") or
+            if (self._aead_file_exists(state_path) or
+                    self._aead_sidecar_paths(state_path, ".bak")):
+                _, data = self.load_aead(state_path, self.secret)
+                self._apply_pin_state(self._decode_pin_state(data))
+                self._secret_created_this_boot = False
+                return
+
+            pin_path = self.path + "/pin"
+            enc_path = self.path + "/enc_secret"
+            if not platform.path_exists_strict(pin_path):
+                # The secret is written first during initial setup. Only that
+                # same boot may finish initializing an empty keystore; on a
+                # later boot a missing state must never silently reset a PIN.
+                if (not self._secret_created_this_boot or
+                        platform.path_exists_strict(enc_path) or
                         any(entry[0].lower().startswith("reckless")
                             for entry in os.ilistdir(self.path))):
                     raise KeyStoreError("Missing PIN state in existing keystore")
-                self.create_empty_pin_file()
+                self.pin = None
+                self._pin_attempts_max = 10
+                self._pin_attempts_left = 10
+                self._enc_secret_ciphertext = None
+                self.save_state()
                 return
-            # verify that the pin file is ok
-            _, data = self.load_aead(self.path + "/pin", self.secret)
-            # load pin object
-            data = json.loads(data.decode())
-            self.pin = unhexlify(data["pin"]) if data["pin"] is not None else None
-            self._pin_attempts_max = data["pin_attempts_max"]
-            self._pin_attempts_left = data["pin_attempts_left"]
+
+            # Migrate the legacy split files without deleting them until the
+            # combined replacement is synced and read back successfully.
+            _, data = self.load_aead(pin_path, self.secret)
+            legacy = json.loads(data.decode())
+            legacy["version"] = 1
+            self.pin = unhexlify(legacy["pin"]) if legacy["pin"] is not None else None
+            self._pin_attempts_max = legacy["pin_attempts_max"]
+            self._pin_attempts_left = legacy["pin_attempts_left"]
+            if platform.path_exists_strict(enc_path):
+                with open(enc_path, "rb") as f:
+                    self._enc_secret_ciphertext = f.read()
+            else:
+                self._enc_secret_ciphertext = None
+            expected = self._current_pin_state()
+            self.save_state()
+            if self._current_pin_state() != expected:
+                raise KeyStoreError("PIN state migration did not persist")
+            for path in (pin_path, enc_path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            platform.sync()
         except Exception as e:
             raise CriticalErrorWipeImmediately("Could not verify the PIN state: %s" % e)
+
+    def _decode_pin_state(self, data):
+        obj = json.loads(data.decode())
+        if not isinstance(obj, dict) or obj.get("version") != 1:
+            raise KeyStoreError("Unsupported PIN state format")
+        pin_hex = obj.get("pin")
+        pin = unhexlify(pin_hex) if pin_hex is not None else None
+        if pin is not None and len(pin) != 32:
+            raise KeyStoreError("Invalid PIN state hash")
+        attempts_max = obj.get("pin_attempts_max")
+        attempts_left = obj.get("pin_attempts_left")
+        if (type(attempts_max) is not int or type(attempts_left) is not int or
+                not 1 <= attempts_max <= 255 or
+                not 0 <= attempts_left <= attempts_max):
+            raise KeyStoreError("Invalid PIN attempt state")
+        enc_hex = obj.get("enc_secret")
+        ciphertext = unhexlify(enc_hex) if enc_hex is not None else None
+        if pin is None and ciphertext is not None:
+            raise KeyStoreError("Encryption key exists without a PIN")
+        return pin, attempts_max, attempts_left, ciphertext
+
+    def _apply_pin_state(self, state):
+        (self.pin, self._pin_attempts_max, self._pin_attempts_left,
+         self._enc_secret_ciphertext) = state
+        self.enc_secret = None
+        self.pin_secret = None
+
+    def _current_pin_state(self):
+        return (self.pin, self._pin_attempts_max, self._pin_attempts_left,
+                self._enc_secret_ciphertext)
 
     def create_empty_pin_file(self):
         self.pin = None
@@ -80,6 +147,7 @@ class FlashKeyStore(RAMKeyStore):
     def create_new_secret(self, path):
         """Generate new secret and default PIN config"""
         super().create_new_secret(path)
+        self._secret_created_this_boot = True
         # set pin object
         self.create_empty_pin_file()
         return self.secret
@@ -115,19 +183,22 @@ class FlashKeyStore(RAMKeyStore):
         Raises CriticalErrorWipeImmediately if no attempts left.
         """
         # if anything goes wrong here - wipe
+        if self._pin_attempts_left <= 0:
+            raise CriticalErrorWipeImmediately("No PIN attempts left")
         try:
             # decrease the counter
             self._pin_attempts_left -= 1
             self.save_state()
         except Exception as e:
             raise CriticalErrorWipeImmediately(str(e))
-        if self._pin_attempts_left <= 0:
-            raise CriticalErrorWipeImmediately("No PIN attempts left")
         # calculate hmac with entered PIN
         key = tagged_hash("pin", self.secret)
-        pin_hmac = hmac.new(key=key, msg=pin.encode(), digestmod="sha256").digest()
+        pin_bytes = pin.encode() if isinstance(pin, str) else pin
+        pin_hmac = hmac.new(key=key, msg=pin_bytes, digestmod="sha256").digest()
         # check hmac is the same (constant-time compare, L6 - do not replace with == / !=)
         if not consteq(pin_hmac, self.pin):
+            if self._pin_attempts_left <= 0:
+                raise CriticalErrorWipeImmediately("No PIN attempts left")
             raise PinError(
                 "Invalid PIN!\n%d of %d attempts left..."
                 % (self._pin_attempts_left, self._pin_attempts_max)
@@ -136,7 +207,7 @@ class FlashKeyStore(RAMKeyStore):
         try:
             self.save_state()
             # derive PIN keys for reckless storage
-            self.pin_secret = tagged_hash("pin", self.secret + pin.encode())
+            self.pin_secret = tagged_hash("pin", self.secret + pin_bytes)
             self.load_enc_secret()
         except Exception as e:
             self._is_locked = True
@@ -146,9 +217,8 @@ class FlashKeyStore(RAMKeyStore):
         self._is_locked = False
 
     def load_enc_secret(self):
-        fpath = self.path + "/enc_secret"
-        if platform.path_exists_strict(fpath):
-            _, secret = self.load_aead(fpath, self.pin_secret)
+        if self._enc_secret_ciphertext is not None:
+            _, secret = aead_decrypt(self._enc_secret_ciphertext, self.pin_secret)
             if len(secret) != 32:
                 raise KeyStoreError("Invalid encryption secret")
         else:
@@ -157,7 +227,10 @@ class FlashKeyStore(RAMKeyStore):
                 raise KeyStoreError("Missing encryption secret for stored key")
             # create new key if it doesn't exist
             secret = get_random_bytes(32)
-            self.save_aead(fpath, plaintext=secret, key=self.pin_secret)
+            self._enc_secret_ciphertext = aead_encrypt(
+                self.pin_secret, b"", secret
+            )
+            self.save_state()
         self.enc_secret = secret
 
     def lock(self):
@@ -169,45 +242,61 @@ class FlashKeyStore(RAMKeyStore):
         super().clear_secrets()
         self.pin = None
         self.pin_secret = None
+        self._enc_secret_ciphertext = None
 
     def _change_pin(self, old_pin, new_pin):
         self._unlock(old_pin)
         self._set_pin(new_pin)
 
     def save_state(self):
-        """Saves PIN state to flash"""
+        """Atomically save PIN verification and encrypted data-key state."""
         pin = hexlify(self.pin).decode() if self.pin is not None else None
         obj = {
+            "version": 1,
             "pin": pin,
             "pin_attempts_max": self._pin_attempts_max,
             "pin_attempts_left": self._pin_attempts_left,
+            "enc_secret": (hexlify(self._enc_secret_ciphertext).decode()
+                           if self._enc_secret_ciphertext is not None else None),
         }
         data = json.dumps(obj).encode()
-        expected = (self.pin, self._pin_attempts_max, self._pin_attempts_left)
-        self.save_aead(self.path + "/pin", plaintext=data, key=self.secret)
-        # A missing readback must not recurse into first-time PIN creation.
-        if not platform.path_exists_strict(self.path + "/pin"):
+        expected = self._current_pin_state()
+        state_path = self.path + "/pin_state"
+        self.save_aead(state_path, plaintext=data, key=self.secret)
+        if not platform.path_exists_strict(state_path):
             raise CriticalErrorWipeImmediately("PIN state missing after write")
-        # Check the exact state rather than merely authenticating any old state.
-        self.load_state()
-        if expected != (self.pin, self._pin_attempts_max, self._pin_attempts_left):
+        _, persisted = self.load_aead(state_path, self.secret)
+        actual = self._decode_pin_state(persisted)
+        if expected != actual:
             raise CriticalErrorWipeImmediately("PIN state write did not persist")
+        self._secret_created_this_boot = False
 
     def _set_pin(self, pin):
-        """Saves hmac of the PIN code for verification later"""
-        # set up pin
+        """Commit the new PIN and data-key wrapper in one state replacement."""
+        pin_text = pin.decode() if isinstance(pin, bytes) else str(pin)
+        pin_bytes = pin_text.encode()
         key = tagged_hash("pin", self.secret)
-        self.pin = hmac.new(key=key, msg=pin, digestmod="sha256").digest()
-        self.pin_secret = tagged_hash("pin", self.secret + pin.encode())
-        self.save_state()
-        # update encryption secret
-        if self.enc_secret is None:
-            self.enc_secret = get_random_bytes(32)
-        self.save_aead(
-            self.path + "/enc_secret", plaintext=self.enc_secret, key=self.pin_secret
-        )
-        # call unlock now
-        self._unlock(pin)
+        next_pin = hmac.new(key=key, msg=pin_bytes, digestmod="sha256").digest()
+        next_pin_secret = tagged_hash("pin", self.secret + pin_bytes)
+        next_enc_secret = self.enc_secret or get_random_bytes(32)
+        next_ciphertext = aead_encrypt(next_pin_secret, b"", next_enc_secret)
+        previous = self._current_pin_state()
+        previous_pin_secret, previous_enc_secret = self.pin_secret, self.enc_secret
+        previous_locked = self._is_locked
+        self.pin = next_pin
+        self._pin_attempts_left = self._pin_attempts_max
+        self.pin_secret = next_pin_secret
+        self.enc_secret = next_enc_secret
+        self._enc_secret_ciphertext = next_ciphertext
+        self._is_locked = False
+        try:
+            self.save_state()
+        except Exception:
+            self._apply_pin_state(previous)
+            self.pin_secret = previous_pin_secret
+            self.enc_secret = previous_enc_secret
+            self._is_locked = previous_locked
+            raise
 
     @property
     def flashpath(self):

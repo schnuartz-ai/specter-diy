@@ -9,14 +9,145 @@ from pathlib import Path
 from unittest.mock import patch
 
 import platform
+from keystore.flash import FlashKeyStore
+from keystore.core import PinError
+from helpers import aead_encrypt, tagged_hash
 from apps.wallets.wallet import WalletError
 from apps.wallets.manager import WalletManager
 from tests.util import clear_testdir, get_keystore, get_wallets_app, show_loader, communicate
 
 
 class StorageFallbackTest(unittest.TestCase):
+    def new_flash_keystore(self, pin="1234"):
+        platform.maybe_mkdir("testdir")
+        platform.maybe_mkdir("testdir/keystore")
+        ks = FlashKeyStore()
+        ks.path = "testdir/keystore"
+        ks.load_secret(ks.path)
+        ks.load_state()
+        if pin is not None:
+            ks._set_pin(pin)
+        return ks
+
+    def reload_flash_keystore(self):
+        ks = FlashKeyStore()
+        ks.path = "testdir/keystore"
+        ks.load_secret(ks.path)
+        ks.load_state()
+        return ks
+
+    def test_pin_change_commits_pin_and_wrapped_key_as_one_recoverable_state(self):
+        for fail_sync in (1, 2, 3, 4):
+            with self.subTest(fail_sync=fail_sync):
+                clear_testdir()
+                try:
+                    ks = self.new_flash_keystore()
+                    old_enc_secret = ks.enc_secret
+                    original_sync = platform.sync
+                    sync_calls = [0]
+
+                    def injected_sync():
+                        sync_calls[0] += 1
+                        if sync_calls[0] == fail_sync:
+                            raise OSError(5)
+                        return original_sync()
+
+                    with patch.object(platform, "sync", side_effect=injected_sync):
+                        with self.assertRaises(OSError):
+                            ks._set_pin("5678")
+
+                    recovered = self.reload_flash_keystore()
+                    expected_pin = "1234" if fail_sync <= 2 else "5678"
+                    rejected_pin = "5678" if fail_sync <= 2 else "1234"
+                    recovered._unlock(expected_pin)
+                    self.assertEqual(recovered.enc_secret, old_enc_secret)
+                    recovered.lock()
+                    with self.assertRaises(Exception):
+                        recovered._unlock(rejected_pin)
+                finally:
+                    clear_testdir()
+
+    def test_legacy_split_pin_state_migrates_without_rotating_the_data_key(self):
+        clear_testdir()
+        try:
+            platform.maybe_mkdir("testdir")
+            platform.maybe_mkdir("testdir/keystore")
+            path = "testdir/keystore"
+            secret = b"s" * 32
+            pin = "1234"
+            pin_key = tagged_hash("pin", secret)
+            pin_hash = __import__("hmac").new(
+                pin_key, pin.encode(), "sha256"
+            ).digest()
+            pin_secret = tagged_hash("pin", secret + pin.encode())
+            enc_secret = b"e" * 32
+            with open(path + "/secret", "wb") as f:
+                f.write(secret)
+            legacy = FlashKeyStore()
+            legacy.path = path
+            legacy.secret = secret
+            legacy.save_aead(
+                path + "/pin",
+                plaintext=(b'{"pin":"' + pin_hash.hex().encode() +
+                           b'","pin_attempts_max":10,"pin_attempts_left":7}'),
+                key=secret,
+            )
+            with open(path + "/enc_secret", "wb") as f:
+                f.write(aead_encrypt(pin_secret, b"", enc_secret))
+
+            migrated = self.reload_flash_keystore()
+            self.assertTrue(os.path.exists(path + "/pin_state"))
+            self.assertFalse(os.path.exists(path + "/pin"))
+            self.assertFalse(os.path.exists(path + "/enc_secret"))
+            self.assertEqual(migrated.pin_attempts_left, 7)
+            migrated._unlock(pin)
+            self.assertEqual(migrated.enc_secret, enc_secret)
+        finally:
+            clear_testdir()
+
+    def test_missing_pin_state_after_initialization_fails_closed(self):
+        clear_testdir()
+        try:
+            self.new_flash_keystore(pin="1234")
+            state_path = "testdir/keystore/pin_state"
+            self.assertTrue(os.path.exists(state_path))
+            os.remove(state_path)
+            with self.assertRaises(platform.CriticalErrorWipeImmediately):
+                self.reload_flash_keystore()
+        finally:
+            clear_testdir()
+
+    def test_tenth_correct_pin_attempt_is_checked_before_wipe(self):
+        clear_testdir()
+        try:
+            ks = self.new_flash_keystore()
+            for _ in range(ks.pin_attempts_max - 1):
+                with self.assertRaises(PinError):
+                    ks._unlock("wrong")
+            self.assertEqual(ks.pin_attempts_left, 1)
+            ks._unlock("1234")
+            self.assertFalse(ks.is_locked)
+            self.assertEqual(ks.pin_attempts_left, ks.pin_attempts_max)
+        finally:
+            clear_testdir()
+
+    def test_wrong_tenth_attempt_requests_wipe(self):
+        clear_testdir()
+        try:
+            ks = self.new_flash_keystore()
+            for _ in range(ks.pin_attempts_max - 1):
+                with self.assertRaises(PinError):
+                    ks._unlock("wrong")
+            with self.assertRaises(platform.CriticalErrorWipeImmediately):
+                ks._unlock("wrong")
+            self.assertEqual(ks.pin_attempts_left, 0)
+            with self.assertRaises(platform.CriticalErrorWipeImmediately):
+                self.reload_flash_keystore()._unlock("1234")
+        finally:
+            clear_testdir()
+
     @unittest.skipUnless(shutil.which("bash"), "bash required")
-    def test_release_builds_default_to_qspi_and_isolate_opt_in(self):
+    def test_fallback_build_is_rejected_before_build_tools_run(self):
         script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -24,14 +155,7 @@ class StorageFallbackTest(unittest.TestCase):
             fake.write_text("#!/bin/sh\nmkdir -p bin\nprintf '%s\\n' \"$*\" >> make.log\ntouch bin/specter-diy.bin bin/specter-diy.hex\n")
             fake.chmod(0o755)
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ.get("PATH", ""))
-            env.pop("F469_DISABLE_QSPI", None)
-            subprocess.run(["bash", str(script), "nobootloader"], cwd=tmp, env=env, check=True, stdout=subprocess.PIPE)
-            self.assertIn("F469_DISABLE_QSPI=0", (root / "make.log").read_text())
-            self.assertTrue((root / "release/disco-nobootloader.bin").exists())
             env["F469_DISABLE_QSPI"] = "1"
-            subprocess.run(["bash", str(script), "nobootloader"], cwd=tmp, env=env, check=True, stdout=subprocess.PIPE)
-            make_log = (root / "make.log").read_text()
-            self.assertIn("F469_DISABLE_QSPI=1", make_log)
             for args in ([], ["release"], ["main", "sign"]):
                 with self.subTest(args=args):
                     rejected = subprocess.run(
@@ -39,9 +163,8 @@ class StorageFallbackTest(unittest.TestCase):
                         capture_output=True, text=True,
                     )
                     self.assertNotEqual(rejected.returncode, 0)
-                    self.assertIn("unsigned builds only", rejected.stderr)
-                    self.assertEqual((root / "make.log").read_text(), make_log)
-            self.assertTrue((root / "release/defective-qspi/disco-nobootloader.bin").exists())
+                    self.assertIn("shares erase sectors with the keystore", rejected.stderr)
+                    self.assertFalse((root / "make.log").exists())
 
     @unittest.skipUnless(shutil.which("bash"), "bash required")
     def test_assemble_rejects_hex_replaced_after_recording_the_mode(self):
@@ -55,7 +178,7 @@ class StorageFallbackTest(unittest.TestCase):
                 path = root / "bootloader/build/stm32f469disco" / component / "release"
                 path.mkdir(parents=True)
                 (path / (component + ".hex")).touch()
-            env = dict(os.environ, F469_DISABLE_QSPI="0")
+            env = dict(os.environ)
             result = subprocess.run(
                 ["bash", str(script), "assemble"], cwd=tmp, env=env,
                 capture_output=True, text=True,
@@ -63,17 +186,17 @@ class StorageFallbackTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not match the recorded QSPI build", result.stderr)
 
-    def test_only_explicit_disabled_build_redirects_qspi(self):
+    def test_missing_qspi_never_redirects_into_internal_flash(self):
+        checked = []
+        def missing_mount(path):
+            checked.append(path)
+            raise OSError(19)
         with patch.object(platform, "simulator", False), \
              patch.object(platform.pyb, "f469_qspi_disabled", 1, create=True), \
-             patch.object(platform.os, "stat", side_effect=OSError(19)):
-            self.assertTrue(platform.fpath("/qspi/wallets").endswith("/flash/qspi/wallets"))
-
-        with patch.object(platform, "simulator", False), \
-             patch.object(platform.pyb, "f469_qspi_disabled", 0, create=True), \
-             patch.object(platform.os, "stat", side_effect=OSError(19)):
+             patch.object(platform.os, "stat", side_effect=missing_mount):
             with self.assertRaises(OSError):
                 platform.fpath("/qspi/wallets")
+        self.assertEqual(checked, ["/qspi"])
 
     def test_platform_sync_skips_simulator_and_propagates_hardware_errors(self):
         with patch.object(platform, "simulator", True), \
@@ -85,17 +208,6 @@ class StorageFallbackTest(unittest.TestCase):
              patch.object(platform.os, "sync", side_effect=OSError(5)):
             with self.assertRaises(OSError):
                 platform.sync()
-
-    def test_reserve_accounts_for_allocation_and_fails_closed(self):
-        with patch.object(platform, "simulator", False), \
-             patch.object(platform.os, "statvfs", return_value=(512, 512, 100, 34, 34, 0, 0, 0, 0, 0)):
-            # 16 KiB reserve plus three 512-byte blocks cannot fit.
-            with self.assertRaises(OSError):
-                platform.ensure_qspi_space(1)
-        with patch.object(platform, "simulator", False), \
-             patch.object(platform.os, "statvfs", side_effect=OSError(5)):
-            with self.assertRaises(OSError):
-                platform.ensure_qspi_space(1)
 
     def test_hardware_wipe_only_calls_the_firmware_reset(self):
         with patch.object(platform, "simulator", False), \
@@ -111,7 +223,7 @@ class StorageFallbackTest(unittest.TestCase):
         try:
             ks = get_keystore()
             with patch.object(platform, "fpath", return_value="testdir/qspi"), \
-                 patch.object(platform, "ensure_qspi_space") as reserve:
+                 patch.object(platform, "is_app_storage_path", return_value=True):
                 os.mkdir("testdir/qspi")
                 path = "testdir/qspi/state"
                 ks.save_aead(path, plaintext=b"old")
@@ -119,7 +231,6 @@ class StorageFallbackTest(unittest.TestCase):
                 self.assertEqual(ks.load_aead(path)[1], b"old")
                 ks.save_aead(path, plaintext=b"new")
                 self.assertEqual(ks.load_aead(path)[1], b"new")
-                reserve.assert_not_called()
         finally:
             clear_testdir()
 
@@ -283,8 +394,7 @@ class StorageFallbackTest(unittest.TestCase):
         try:
             ks = get_keystore()
             path = "testdir/encrypted"
-            with patch.object(platform, "is_qspi_path", return_value=True), \
-                 patch.object(platform, "ensure_qspi_space"):
+            with patch.object(platform, "is_app_storage_path", return_value=True):
                 ks.save_aead(path, plaintext=b"old")
                 real_rename = os.rename
                 def fail_install(src, dst):
@@ -306,8 +416,7 @@ class StorageFallbackTest(unittest.TestCase):
         try:
             ks = get_keystore()
             path = "testdir/encrypted"
-            with patch.object(platform, "is_qspi_path", return_value=True), \
-                 patch.object(platform, "ensure_qspi_space"):
+            with patch.object(platform, "is_app_storage_path", return_value=True):
                 ks.save_aead(path, plaintext=b"old")
                 with open(path, "rb") as f:
                     stored = f.read()
@@ -337,8 +446,7 @@ class StorageFallbackTest(unittest.TestCase):
             real_rename, real_remove = os.rename, os.remove
             for failure in ("sync1", "sync2", "sync3", "sync4", "backup", "install", "remove"):
                 path = "testdir/step_" + failure
-                with patch.object(platform, "is_qspi_path", return_value=True), \
-                     patch.object(platform, "ensure_qspi_space"):
+                with patch.object(platform, "is_app_storage_path", return_value=True):
                     ks.save_aead(path, plaintext=b"old")
                     calls = [0]
                     def injected_sync():
@@ -370,8 +478,7 @@ class StorageFallbackTest(unittest.TestCase):
         try:
             ks = get_keystore()
             path = "testdir/encrypted"
-            with patch.object(platform, "is_qspi_path", return_value=True), \
-                 patch.object(platform, "ensure_qspi_space"):
+            with patch.object(platform, "is_app_storage_path", return_value=True):
                 ks.save_aead(path, plaintext=b"old")
                 os.rename(path, path + ".bak")
                 with open(path, "wb") as f:
@@ -397,8 +504,7 @@ class StorageFallbackTest(unittest.TestCase):
             real_open = builtins.open
             for mode in ("short", "close"):
                 path = "testdir/failed_" + mode
-                with patch.object(platform, "is_qspi_path", return_value=True), \
-                     patch.object(platform, "ensure_qspi_space"):
+                with patch.object(platform, "is_app_storage_path", return_value=True):
                     ks.save_aead(path, plaintext=b"old")
                     class FaultyFile:
                         def __init__(self):
@@ -429,8 +535,7 @@ class StorageFallbackTest(unittest.TestCase):
         try:
             ks = get_keystore()
             path = "testdir/encrypted"
-            with patch.object(platform, "is_qspi_path", return_value=True), \
-                 patch.object(platform, "ensure_qspi_space"):
+            with patch.object(platform, "is_app_storage_path", return_value=True):
                 ks.save_aead(path, plaintext=b"current")
                 for suffix in (".bak", ".tmp"):
                     with open(path + suffix, "wb") as f:
@@ -443,42 +548,15 @@ class StorageFallbackTest(unittest.TestCase):
         finally:
             clear_testdir()
 
-    @unittest.skipUnless(shutil.which("bash"), "bash required")
-    def test_protected_wipe_marker_blocks_release_and_signing(self):
-        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
-        with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, F469_DISABLE_QSPI="0")
-            for args in ([], ["release"], ["sign"]):
-                with self.subTest(args=args):
-                    result = subprocess.run(
-                        ["bash", str(script), *args], cwd=tmp, env=env,
-                        capture_output=True, text=True,
-                    )
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("write-protected firmware range", result.stderr)
-
-    @unittest.skipUnless(shutil.which("bash"), "bash required")
-    def test_protected_wipe_marker_blocks_assembly_even_with_matching_image(self):
-        import hashlib
-        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "bin").mkdir()
-            data = b"firmware image"
-            (root / "bin/specter-diy.hex").write_bytes(data)
-            for component in ("startup", "bootloader"):
-                path = root / "bootloader/build/stm32f469disco" / component / "release"
-                path.mkdir(parents=True)
-                (path / (component + ".hex")).touch()
-            for mode in ("0", "1"):
-                (root / "bin/f469-qspi-mode").write_text(
-                    mode + "\n" + hashlib.sha256(data).hexdigest() + "  ./bin/specter-diy.hex\n"
-                )
-                result = subprocess.run(
-                    ["bash", str(script), "assemble"], cwd=tmp,
-                    env=dict(os.environ, F469_DISABLE_QSPI=mode),
-                    capture_output=True, text=True,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("write-protected firmware range", result.stderr)
-                self.assertFalse((root / "release").exists())
+    def test_wipe_marker_is_outside_signed_firmware_range(self):
+        root = Path(__file__).resolve().parents[2]
+        boot_map = (root / "bootloader/platforms/stm32f469disco/common/"
+                    "memory_map.ld").read_text()
+        linker = (root / "f469-disco/micropython/ports/stm32/boards/"
+                  "STM32F469DISC/specter_wipe.ld").read_text()
+        firmware_start = 0x08020000
+        firmware_size = 1408 * 1024
+        marker = 0x08180000
+        self.assertIn("LENGTH = 1408K", boot_map)
+        self.assertIn("_specter_wipe_start = 0x08180000", linker)
+        self.assertEqual(firmware_start + firmware_size, marker)

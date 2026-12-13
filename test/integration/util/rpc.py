@@ -9,30 +9,21 @@ RPC_PORTS = {"test": 18332, "regtest": 18443, "main": 8332, "signet": 38332}
 
 # detects regtest, makes sure default wallet exists and gets some funds there
 def prepare_rpc():
-    # r = BitcoinRPC("bitcoin","secret",port=18778)
-    # t0 = time.time()
-    # rpc = None
-    # while rpc is None:
-    #     try:
-    #         info = r.getmininginfo()
-    #         if info["chain"] == "regtest":
-    #             rpc = r
-    #             break
-    #         else:
-    #             raise RuntimeError("Invalid network: %s" % info["chain"])
-    #     except Exception as e:
-    #         print(e)
-    #     time.sleep(1)
-    #     if time.time()-t0 > 10:
-    #         raise RuntimeError("Timeout connecting to Core!")
-    #         break
-    rpcs = autodetect_rpc_confs()
-    rpc = None
-    for conf in rpcs:
-        r = BitcoinRPC(**conf)
-        if r.getmininginfo()["chain"] == "regtest":
-            rpc = r
+    rpc = BitcoinRPC(user="bitcoin", password="secret", host="127.0.0.1",
+                     port=18778, protocol="http")
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            chain = rpc.getmininginfo()["chain"]
+            if chain != "regtest":
+                raise RuntimeError("Invalid network: %s" % chain)
             break
+        except RuntimeError:
+            raise
+        except Exception as e:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out connecting to test Bitcoin Core") from e
+            time.sleep(0.2)
     wallets = rpc.listwallets()
     if "" not in wallets:
         rpc.createwallet("")

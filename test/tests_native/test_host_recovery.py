@@ -79,8 +79,7 @@ class HostSettingsRecoveryTest(unittest.TestCase):
 
             host = TestHost("testdir/hosts")
             path = host.settings_fname
-            with patch.object(platform, "is_qspi_path", return_value=True), \
-                 patch.object(platform, "ensure_qspi_space"):
+            with patch.object(platform, "is_app_storage_path", return_value=True):
                 ks.save_aead(path, adata=b'{"enabled":false}', key=ks.settings_key)
                 os.rename(path, path + ".bak.7")
                 self.assertFalse(host.load_settings(ks)["enabled"])

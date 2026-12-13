@@ -163,12 +163,10 @@ int main(void) {
             source = Path(tmp) / "factory_reset.c"
             binary = Path(tmp) / "factory_reset"
             source.write_text(harness)
-            for qspi_disabled in (0, 1):
-                with self.subTest(qspi_disabled=qspi_disabled):
-                    subprocess.run(
-                        ["gcc", "-std=c11", "-Wall", "-Werror",
-                         f"-DMICROPY_HW_F469DISC_DISABLE_QSPI={qspi_disabled}",
-                         str(source), "-o", str(binary)],
-                        check=True,
-                    )
-                    subprocess.run([str(binary)], check=True)
+            subprocess.run(
+                ["gcc", "-std=c11", "-Wall", "-Werror",
+                 "-DMICROPY_HW_F469DISC_DISABLE_QSPI=0",
+                 str(source), "-o", str(binary)],
+                check=True,
+            )
+            subprocess.run([str(binary)], check=True)

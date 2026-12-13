@@ -14,9 +14,8 @@ FROZEN_MANIFEST_DEBUG ?= ../../../../manifests/debug.py
 FROZEN_MANIFEST_UNIX ?= ../../../../manifests/unix.py
 DEBUG ?= 0
 USE_DBOOT ?= 0
-F469_DISABLE_QSPI ?= 0
-F469_STM32_BUILD = build-$(BOARD)-dboot$(USE_DBOOT)-qspi-off$(F469_DISABLE_QSPI)
-F469_BUILD_FLAGS = BUILD=$(F469_STM32_BUILD) SPECTER_FACTORY_RESET=1 F469_DISABLE_QSPI=$(F469_DISABLE_QSPI)
+F469_STM32_BUILD = build-$(BOARD)-dboot$(USE_DBOOT)
+F469_BUILD_FLAGS = BUILD=$(F469_STM32_BUILD) SPECTER_FACTORY_RESET=1
 GIT_INFO ?= src/git_info.py
 
 $(TARGET_DIR):
@@ -61,7 +60,7 @@ disco: $(TARGET_DIR) mpy-cross $(MPY_DIR)/ports/stm32 git-info
                 $(TARGET_DIR)/specter-diy.hex
 
 # disco board with bitcoin library
-debug: F469_STM32_BUILD = build-$(BOARD)-debug-dboot$(USE_DBOOT)-qspi-off$(F469_DISABLE_QSPI)
+debug: F469_STM32_BUILD = build-$(BOARD)-debug-dboot$(USE_DBOOT)
 debug: $(TARGET_DIR) mpy-cross $(MPY_DIR)/ports/stm32 git-info
 	@echo Building firmware
 	$(MAKE) -C $(MPY_DIR)/ports/stm32 \
@@ -106,7 +105,7 @@ clean:
 	$(MAKE) -C $(MPY_DIR)/ports/unix \
 		USER_C_MODULES=$(USER_C_MODULES) \
 		FROZEN_MANIFEST=$(FROZEN_MANIFEST_UNIX) clean
-	rm -rf $(MPY_DIR)/ports/stm32/build-$(BOARD)-dboot*-qspi-off* \
-		$(MPY_DIR)/ports/stm32/build-$(BOARD)-debug-dboot*-qspi-off*
+	rm -rf $(MPY_DIR)/ports/stm32/build-$(BOARD)-dboot* \
+		$(MPY_DIR)/ports/stm32/build-$(BOARD)-debug-dboot*
 
 .PHONY: all clean git-info frozen-import-smoke

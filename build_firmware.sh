@@ -3,13 +3,11 @@
 set -e
 INFO="\e[1;36m"
 ENDCOLOR="\e[0m"
-F469_DISABLE_QSPI="${F469_DISABLE_QSPI:-0}"
-case "$F469_DISABLE_QSPI" in
-  0) RELEASE_DIR="release" ;;
-  1) RELEASE_DIR="release/defective-qspi"
-     echo "Building experimental firmware for boards with defective QSPI." >&2 ;;
-  *) echo "F469_DISABLE_QSPI must be 0 or 1" >&2; exit 1 ;;
-esac
+RELEASE_DIR="release"
+if [ "${F469_DISABLE_QSPI:-0}" != 0 ]; then
+  echo "Internal-flash QSPI fallback was removed because it shares erase sectors with the keystore." >&2
+  exit 1
+fi
 
 usage() {
   echo "Usage: $0 [all|release|main|bootloader|assemble|nobootloader|sign|hash|ownership] ..."
@@ -23,31 +21,8 @@ else
   ACTIONS=("$@")
 fi
 
-if [ "$F469_DISABLE_QSPI" = 1 ]; then
-  for action in "${ACTIONS[@]}"; do
-    case "$action" in
-      all|release|sign)
-        echo "Experimental QSPI fallback supports unsigned builds only. Use nobootloader for hardware testing." >&2
-        exit 1 ;;
-    esac
-  done
-fi
-
-# The pinned secure bootloader write-protects the full 1664 KiB main
-# firmware range, including the wipe record in sector 20. Do not generate
-# or sign a deployable image until the marker location is compatible.
-refuse_protected_wipe_release() {
-  echo "Release blocked: factory-reset marker is in the secure bootloader's write-protected firmware range." >&2
-  exit 1
-}
-for action in "${ACTIONS[@]}"; do
-  case "$action" in
-    all|release|sign) refuse_protected_wipe_release ;;
-  esac
-done
-
 firmware_build_record() {
-  printf '%s\n' "$F469_DISABLE_QSPI"
+  printf '0\n'
   sha256sum ./bin/specter-diy.hex
 }
 
@@ -61,7 +36,7 @@ ${ENDCOLOR}"
   export SPECTER_REPRODUCIBLE_BUILD=1
   rm -f ./bin/f469-qspi-mode
   make clean
-  make disco USE_DBOOT=1 F469_DISABLE_QSPI="$F469_DISABLE_QSPI"
+  make disco USE_DBOOT=1
   firmware_build_record > ./bin/f469-qspi-mode
 }
 
@@ -104,12 +79,10 @@ ${ENDCOLOR}"
 
   if [ ! -f ./bin/f469-qspi-mode ] ||
      [ "$(cat ./bin/f469-qspi-mode)" != "$(firmware_build_record)" ]; then
-    echo "Firmware does not match the recorded QSPI build; run main with the same F469_DISABLE_QSPI value first." >&2
+    echo "Firmware does not match the recorded QSPI build; run main first." >&2
     exit 1
   fi
 
-
-  refuse_protected_wipe_release
 
   mkdir -p "$RELEASE_DIR"
 
@@ -150,7 +123,7 @@ ${ENDCOLOR}"
   rm -f ./bin/f469-qspi-mode
   mkdir -p "$RELEASE_DIR"
   make clean
-  make disco F469_DISABLE_QSPI="$F469_DISABLE_QSPI"
+  make disco
   cp ./bin/specter-diy.bin "$RELEASE_DIR/disco-nobootloader.bin"
   cp ./bin/specter-diy.hex "$RELEASE_DIR/disco-nobootloader.hex"
   echo -e "Firmware without bootloader saved to $RELEASE_DIR/disco-nobootloader.{bin,hex}"

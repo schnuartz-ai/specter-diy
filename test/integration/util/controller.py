@@ -117,7 +117,7 @@ class SimController:
 class BitcoinCore:
     datadir = "./testdir/"
     def __init__(self):
-        pass
+        self.proc = None
 
     def start(self):
         print("starting Bitcon Core in regtest mode with datadir %s" % self.datadir)
@@ -129,15 +129,26 @@ class BitcoinCore:
             os.mkdir(self.datadir)
         except:
             pass
-        self.proc = subprocess.Popen("bitcoind -datadir=%s -regtest -fallbackfee=0.0002 -rpcuser=bitcoin -rpcpassword=secret -rpcport=18778 -port=18779" % self.datadir,
-                                stdout=subprocess.PIPE,
-                                shell=True, preexec_fn=os.setsid)
-        time.sleep(1)
+        self.proc = subprocess.Popen(
+            ["bitcoind", "-datadir=%s" % self.datadir, "-regtest",
+             "-fallbackfee=0.0002", "-rpcuser=bitcoin", "-rpcpassword=secret",
+             "-rpcport=18778", "-port=18779", "-deprecatedrpc=create_bdb"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
 
     def shutdown(self):
         print("shutting down Bitcon Core")
-        os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)  # Send the signal to all the process groups
-        time.sleep(3)
+        if self.proc is not None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                self.proc.wait(timeout=10)
+            except ProcessLookupError:
+                pass
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                self.proc.wait(timeout=5)
+            self.proc = None
         try:
             shutil.rmtree(self.datadir)
         except:

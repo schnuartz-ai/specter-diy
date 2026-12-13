@@ -111,8 +111,6 @@ class Specter:
         else:
             build_note = "Build type: %s" % _format_status(build_type)
         sections.append(build_note)
-        if platform.qspi_disabled():
-            sections.append("Experimental storage mode. Factory reset erases internal flash only.")
 
         return "\n\n".join(sections)
 
@@ -190,8 +188,6 @@ class Specter:
         try:
             if platform.take_completed_wipe():
                 message = "Internal flash and QSPI were erased."
-                if platform.qspi_disabled():
-                    message = "Internal flash was erased. Data on the disabled QSPI chip may remain."
                 await self.gui.alert("Factory reset complete", message)
 
             # check if the user already selected the keystore class
@@ -634,10 +630,7 @@ class Specter:
                 return
             # WIPE
             elif menuitem == 123:
-                if platform.qspi_disabled():
-                    wipe_note = "This erases internal flash only. Data on the disabled QSPI chip may remain."
-                else:
-                    wipe_note = "This erases internal flash and QSPI."
+                wipe_note = "This erases internal flash and QSPI."
                 wipe_note += " SD cards and smartcards keep their data."
                 if await self.gui.prompt(
                     "Wipe the device?",
