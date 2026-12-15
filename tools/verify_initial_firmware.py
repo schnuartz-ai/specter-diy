@@ -13,7 +13,7 @@ _BOOTLOADER_TOOLS = os.path.join(_REPO_ROOT, "bootloader", "tools")
 if _BOOTLOADER_TOOLS not in sys.path:
     sys.path.insert(0, _BOOTLOADER_TOOLS)
 
-from core.blsection import PayloadSection, SignatureSection  # noqa: E402
+from core.blsection import PayloadSection  # noqa: E402
 from core.memmap import get_memmap  # noqa: E402
 
 _spec_path = os.path.join(_BOOTLOADER_TOOLS, "upgrade-generator.py")
@@ -25,6 +25,7 @@ load_sections = _upgrade_generator.load_sections
 parse_sections = _upgrade_generator.parse_sections
 
 FLASH_BASE = 0x08000000
+STARTUP_SIZE = 16 * 1024
 EXPECTED_MAIN_BASE = 0x08020000
 EXPECTED_MAIN_SIZE = 1664 * 1024
 EXPECTED_BOOT_BASE = 0x081C0000
@@ -70,6 +71,8 @@ def _read_icr(image, section_name, section_base, section_size, payload):
     actual_crc = zlib.crc32(image_payload) & 0xFFFFFFFF
     if actual_crc != payload_crc:
         raise ValueError(f"{section_name} ICR payload CRC is invalid")
+    if any(byte != 0xff for byte in image[payload_end:offset]):
+        raise ValueError(f"{section_name} unused flash is not erased")
     if image_payload != payload:
         raise ValueError(f"{section_name} payload differs from the signed upgrade")
     return version, actual_crc, payload_size
@@ -77,6 +80,16 @@ def _read_icr(image, section_name, section_base, section_size, payload):
 
 def verify_initial_firmware(initial_bytes, upgrade_bytes, expected_version):
     """Raise ValueError unless the image records and firmware match the upgrade."""
+    # make-initial-firmware.py ends at the final boot ICR; the VCR is not emitted.
+    expected_size = EXPECTED_BOOT_BASE + EXPECTED_BOOT_SIZE - VCR_SIZE - FLASH_BASE
+    if len(initial_bytes) != expected_size:
+        raise ValueError("initial firmware has an unexpected length")
+    if any(byte != 0xff for byte in initial_bytes[STARTUP_SIZE:EXPECTED_MAIN_BASE - FLASH_BASE]):
+        raise ValueError("initial firmware contains data in reserved flash before main firmware")
+    main_vcr = EXPECTED_BOOT_BASE - FLASH_BASE - VCR_SIZE
+    if any(byte != 0xff for byte in initial_bytes[main_vcr:main_vcr + VCR_SIZE]):
+        raise ValueError("initial firmware contains an unexpected main VCR")
+
     sections = load_sections(io.BytesIO(upgrade_bytes))
     payload_sections, signatures = parse_sections(sections)
     if signatures is None or not signatures.signatures:

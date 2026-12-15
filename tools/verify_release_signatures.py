@@ -105,6 +105,35 @@ def raw_signature_fingerprints(upgrade_bytes):
     return fingerprints
 
 
+def unsigned_payload_bytes(upgrade_bytes, *, unsigned=False):
+    """Return original payload section bytes, excluding a trailing sign section.
+
+    Production generation omits the signature section until import-sig.
+    An empty trailing signature section on unsigned fixtures is also valid.
+    The authoritative parser separately validates all signed header/payload CRCs.
+    """
+    offset = 0
+    while offset < len(upgrade_bytes):
+        if len(upgrade_bytes) - offset < 256:
+            raise ValueError("truncated section header")
+        header = upgrade_bytes[offset:offset + 256]
+        name = header[8:24].split(b"\0", 1)[0]
+        size = struct.unpack_from("<I", header, 28)[0]
+        end = offset + 256 + size
+        if end > len(upgrade_bytes):
+            raise ValueError("section payload extends beyond the upgrade file")
+        if name == b"sign":
+            if end != len(upgrade_bytes):
+                raise ValueError("signature section must be last")
+            if unsigned and size:
+                raise ValueError("unsigned build contains signature records")
+            return upgrade_bytes[:offset]
+        offset = end
+    if not unsigned:
+        raise ValueError("signed upgrade has no signature section")
+    return upgrade_bytes
+
+
 def thresholds_from_pubkeys(pubkeys_c_path):
     """Read both production thresholds from the authoritative key-set source."""
     with open(pubkeys_c_path, encoding="utf-8") as source:
@@ -124,7 +153,7 @@ def thresholds_from_pubkeys(pubkeys_c_path):
 
 def check_signatures(upgrade_bytes, pubkeys_c_path, provided_count=None,
                      require_bootloader=False, require_main=False,
-                     expected_version=None):
+                     expected_version=None, unsigned_upgrade=None):
     """Return a PolicyResult for an already-signed upgrade file (bytes)."""
     info = get_pubkey_info(pubkeys_c_path)
     vendor = {bytes.fromhex(fp): (owner, pk) for owner, fp, pk in info["vendor"]}
@@ -141,7 +170,7 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, provided_count=None,
     # key set itself is invalid and the bootloader would refuse to boot with it,
     # so "policy satisfied" would be a false statement.
     n_vendor = len(vendor)
-    n_maint = len(maint)
+    n_main = len(set(vendor) | set(maint))
     if not 1 <= boot_threshold <= n_vendor:
         return PolicyResult(
             False,
@@ -149,11 +178,11 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, provided_count=None,
             f"in [1, {n_vendor}] (number of vendor keys)",
             [], True, boot_threshold,
         )
-    if not 1 <= main_threshold <= n_vendor + n_maint:
+    if not 1 <= main_threshold <= n_main:
         return PolicyResult(
             False,
             f"invalid key set: main_fw_sig_threshold {main_threshold} is not in "
-            f"[1, {n_vendor + n_maint}] (vendor + maintainer keys)",
+            f"[1, {n_main}] (vendor + maintainer keys)",
             [], False, main_threshold,
         )
 
@@ -204,6 +233,16 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, provided_count=None,
                 [], False, main_threshold,
             )
 
+    if unsigned_upgrade is not None:
+        try:
+            if unsigned_payload_bytes(upgrade_bytes) != unsigned_payload_bytes(
+                    unsigned_upgrade, unsigned=True):
+                return PolicyResult(False, "signed payload differs from the unsigned build",
+                                    [], False, 0)
+        except ValueError as exc:
+            return PolicyResult(False, f"invalid unsigned comparison: {exc}",
+                                [], False, 0)
+
     message = make_signature_message(payload_sections)
     is_bootloader = any(s.name == "boot" for s in payload_sections)
 
@@ -245,8 +284,12 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, provided_count=None,
                 )
             valid_signers.append(owner)
         elif fp in maint and is_bootloader:
-            # A maintainer-only key on a bootloader upgrade is not an error,
-            # it simply does not count toward the vendor threshold.
+            # Generic on-device policy ignores maintainer-only signatures on a
+            # bootloader upgrade. The production finalizer accepts vendor inputs
+            # only, so reject rather than silently ignoring them in release mode.
+            if require_bootloader:
+                return PolicyResult(False, "release bootloader signatures must be vendor signatures",
+                                    valid_signers, is_bootloader, threshold)
             continue
         else:
             return PolicyResult(
@@ -280,12 +323,19 @@ def main(argv=None):
                     help="reject upgrades without exactly one bootloader payload")
     ap.add_argument("--require-main", action="store_true",
                     help="reject upgrades without exactly one main firmware payload")
+    ap.add_argument("--unsigned-upgrade",
+                    help="original unsigned build; require byte-identical payload sections")
     ap.add_argument("--expected-version",
                     help="require the main firmware payload to have this version")
     args = ap.parse_args(argv)
 
     with open(args.upgrade, "rb") as fh:
         upgrade_bytes = fh.read()
+
+    unsigned_upgrade = None
+    if args.unsigned_upgrade is not None:
+        with open(args.unsigned_upgrade, "rb") as fh:
+            unsigned_upgrade = fh.read()
 
     res = check_signatures(
         upgrade_bytes,
@@ -294,6 +344,7 @@ def main(argv=None):
         require_bootloader=args.require_bootloader,
         require_main=args.require_main,
         expected_version=args.expected_version,
+        unsigned_upgrade=unsigned_upgrade,
     )
 
     kind = "bootloader" if res.is_bootloader else "main-firmware"

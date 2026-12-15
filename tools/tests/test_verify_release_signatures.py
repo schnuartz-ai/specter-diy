@@ -180,7 +180,7 @@ def build_initial_firmware_case(main_version=(1, 10, 5)):
     upgrade = sign_with(unsigned.getvalue(), "vend1", "vend2")
 
     image = bytearray(b"\xff" * (
-        vif.EXPECTED_BOOT_BASE + vif.EXPECTED_BOOT_SIZE - vif.FLASH_BASE
+        vif.EXPECTED_BOOT_BASE + vif.EXPECTED_BOOT_SIZE - vif.VCR_SIZE - vif.FLASH_BASE
     ))
     for section, base, size in (
         (sections[0], vif.EXPECTED_BOOT_BASE, vif.EXPECTED_BOOT_SIZE),
@@ -336,8 +336,8 @@ def test_release_finalize_workflow_uses_trusted_post_package_gate():
 
     required_steps = (
         "name: Checkout exact release tag",
-        "name: Prepare clean release output directory",
         "name: Validate release tag and bind it to reviewed master",
+        "name: Record clean-build artifacts outside release checkout",
         "name: Prepare final release files and SHA-256 manifest",
         "name: Enforce bootloader signature policy (trusted verifier from master)",
         "name: Create final release summary",
@@ -349,6 +349,9 @@ def test_release_finalize_workflow_uses_trusted_post_package_gate():
 
     policy = workflow[positions[4]:positions[5]]
     assert "docker run" not in policy
+    assert '--unsigned-upgrade "$RUNNER_TEMP/unsigned-upgrade.bin"' in policy
+    assert '/trusted-keys/pubkeys.c' in workflow
+    assert 'imported successfully.' in workflow
     assert "python3 ./bootloader/tools/" not in policy
 
 
@@ -465,3 +468,124 @@ def test_final_policy_rejects_wrong_expected_version_and_missing_sections():
         expected_version="1.10.5",
     )
     assert not missing_boot.ok and "missing the required bootloader" in missing_boot.reason
+
+
+def test_final_policy_compares_exact_unsigned_payloads():
+    original = build_unsigned()
+    signed = sign_with(original, "vend1", "vend2")
+    assert vrs.check_signatures(
+        signed, TEST_PUBKEYS_C, provided_count=2, unsigned_upgrade=original,
+    ).ok
+    # Another valid, independently signed build of the same version is not
+    # permitted to replace the exact unsigned build that was recorded.
+    changed = mutate_payload(original)
+    other_signed = sign_with(changed, "vend1", "vend2")
+    rejected = vrs.check_signatures(
+        other_signed, TEST_PUBKEYS_C, provided_count=2, unsigned_upgrade=original,
+    )
+    assert not rejected.ok and "differs from the unsigned build" in rejected.reason
+    # Match the real gen command, which emits no signature section initially.
+    raw_unsigned = vrs.unsigned_payload_bytes(original, unsigned=True)
+    assert vrs.check_signatures(
+        signed, TEST_PUBKEYS_C, provided_count=2, unsigned_upgrade=raw_unsigned,
+    ).ok
+    assert not vrs.check_signatures(
+        signed, TEST_PUBKEYS_C, provided_count=2, unsigned_upgrade=signed,
+    ).ok
+
+
+def test_initial_firmware_rejects_append_and_reserved_flash():
+    upgrade, initial = build_initial_firmware_case()
+    with pytest.raises(ValueError, match="unexpected length"):
+        vif.verify_initial_firmware(initial + b"\xff", upgrade, "1.10.5")
+    tampered = bytearray(initial)
+    tampered[vif.STARTUP_SIZE] = 0
+    with pytest.raises(ValueError, match="reserved flash"):
+        vif.verify_initial_firmware(bytes(tampered), upgrade, "1.10.5")
+
+
+def test_workflow_import_writes_nonempty_logs(tmp_path):
+    """Run the actual workflow step against the real, silent import-sig CLI."""
+    import textwrap
+
+    original = vrs.unsigned_payload_bytes(build_unsigned(), unsigned=True)
+    release = tmp_path / "source" / "release"
+    (release / "meta").mkdir(parents=True)
+    upgrade = release / "specter_upgrade.bin"
+    upgrade.write_bytes(original)
+    # Construct the workspace layout used by Actions, with the reviewed
+    # bootloader tools outside the release-tag checkout.
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    (trusted / "bootloader").symlink_to(Path(REPO_ROOT) / "bootloader",
+                                      target_is_directory=True)
+    workflow = (Path(REPO_ROOT) / ".github/workflows/release-finalize.yml").read_text()
+    step = workflow.split("      - name: Import external vendor signatures\n", 1)[1]
+    step = step.split("\n      - name:", 1)[0].split("        run: |\n", 1)[1]
+    message = make_signature_message(_ug.load_sections(io.BytesIO(original)))
+    env = {
+        **os.environ,
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "GITHUB_ENV": str(tmp_path / "env"),
+        "SIG1": sign_recoverable(message, seckey("vend1")),
+        "SIG2": sign_recoverable(message, seckey("vend2")),
+        "SIG3": "",
+        "SIG4": "",
+        "BOOT_THRESHOLD": "2",
+    }
+    # sign_recoverable may return bytes depending on the bootloader revision.
+    env = {key: value.decode("ascii") if isinstance(value, bytes) else value
+           for key, value in env.items()}
+    result = subprocess.run(
+        ["bash", "-c", textwrap.dedent(step)], cwd=release.parent, env=env,
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    for index in (1, 2):
+        log = release / "meta" / f"signature-import-{index}.log"
+        assert "imported successfully." in log.read_text()
+    assert vrs.check_signatures(
+        upgrade.read_bytes(), TEST_PUBKEYS_C, provided_count=2,
+        unsigned_upgrade=original,
+    ).ok
+
+
+def test_initial_verifier_accepts_real_generator_image(tmp_path):
+    """Use the pinned bootloader generator rather than only synthetic ICRs."""
+    from intelhex import IntelHex
+
+    upgrade, _ = build_initial_firmware_case()
+    payloads, _ = _ug.parse_sections(_ug.load_sections(io.BytesIO(upgrade)))
+    by_name = {section.name: section for section in payloads}
+
+    def write_hex(name, address, data):
+        path = tmp_path / f"{name}.hex"
+        ih = IntelHex()
+        ih.frombytes(data, offset=address)
+        ih.write_hex_file(str(path))
+        return str(path)
+
+    startup = write_hex("startup", vif.FLASH_BASE, b"STARTUP")
+    boot = write_hex("boot", vif.EXPECTED_BOOT_BASE, by_name["boot"].payload)
+    main = write_hex("main", vif.EXPECTED_MAIN_BASE, by_name["main"].payload)
+    image = tmp_path / "initial.bin"
+    result = subprocess.run(
+        [sys.executable, os.path.join(BOOTLOADER_TOOLS, "make-initial-firmware.py"),
+         "-s", startup, "-b", boot, "-f", main, "-bin", str(image)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Initial firmware verified" in vif.verify_initial_firmware(
+        image.read_bytes(), upgrade, "1.10.5",
+    )
+
+
+def test_final_release_rejects_nonvendor_signature_even_above_threshold():
+    signed = sign_with(build_unsigned(), "vend1", "vend2", "maint1")
+    assert check(signed, 3).ok
+    result = vrs.check_signatures(
+        signed, TEST_PUBKEYS_C, provided_count=3, require_bootloader=True,
+        require_main=True, expected_version="1.10.5",
+    )
+    assert not result.ok and "must be vendor signatures" in result.reason

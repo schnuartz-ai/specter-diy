@@ -155,10 +155,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Prepare clean release output directory
-        shell: bash
-        run: bash "$GITHUB_WORKSPACE/trusted/tools/build-production-firmware.sh" --prepare
-
       - name: Set up Python for the trusted verifier
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -216,10 +212,11 @@ jobs:
           fi
 
           git submodule update --init --recursive
+          bash "$GITHUB_WORKSPACE/trusted/tools/build-production-firmware.sh" --prepare
 
           VERSION="${RELEASE_TAG#v}"
 
-          THRESHOLDS="$(python3 - "$GITHUB_WORKSPACE/trusted/bootloader/keys/production/pubkeys.c" <<'PY'
+          THRESHOLDS="$(python3 -I - "$GITHUB_WORKSPACE/trusted/bootloader/keys/production/pubkeys.c" <<'PY'
           import pathlib
           import re
           import sys
@@ -263,7 +260,7 @@ jobs:
           sha256sum bootloader/keys/production/pubkeys.c \
             > release/meta/production-pubkeys.sha256
 
-          python3 "$GITHUB_WORKSPACE/trusted/bootloader/tools/parse_pubkeys.py" \
+          python3 -I "$GITHUB_WORKSPACE/trusted/bootloader/tools/parse_pubkeys.py" \
             "$GITHUB_WORKSPACE/source/bootloader/keys/production/pubkeys.c" \
             > release/meta/production-keys.txt
 
@@ -271,12 +268,14 @@ jobs:
         shell: bash
         run: bash "$GITHUB_WORKSPACE/trusted/tools/build-production-firmware.sh"
 
-      - name: Record initial firmware hash outside release checkout
+      - name: Record clean-build artifacts outside release checkout
         shell: bash
         run: |
           set -euo pipefail
           sha256sum release/initial_firmware.bin \
             | awk '{print $1}' > "$RUNNER_TEMP/initial-firmware.sha256"
+          cmp release/specter_upgrade.bin release/specter_upgrade_unsigned.bin
+          cp -- release/specter_upgrade_unsigned.bin "$RUNNER_TEMP/unsigned-upgrade.bin"
 
       - name: Verify release tag matches firmware version
         shell: bash
@@ -313,14 +312,8 @@ jobs:
           fi
 
           MESSAGE_FILE="$RUNNER_TEMP/signing-message-before.txt"
-          docker run --rm \
-            --platform linux/amd64 \
-            --network none \
-            -v "$PWD:/app:ro" \
-            specter-reproducible \
-            python3 ./bootloader/tools/upgrade-generator.py \
-              message ./release/specter_upgrade.bin \
-            > "$MESSAGE_FILE"
+          python3 -Es "$GITHUB_WORKSPACE/trusted/bootloader/tools/upgrade-generator.py" \
+            message "$RUNNER_TEMP/unsigned-upgrade.bin" > "$MESSAGE_FILE"
 
           python3 - "$MESSAGE_FILE" <<'PY'
           import pathlib
@@ -355,16 +348,9 @@ jobs:
 
             SIGNATURE_INDEX=$((COUNT + 1))
             IMPORT_LOG="release/meta/signature-import-${SIGNATURE_INDEX}.log"
-            if ! docker run --rm \
-              --platform linux/amd64 \
-              --network none \
-              -v "$PWD:/app" \
-              specter-reproducible \
-              python3 ./bootloader/tools/upgrade-generator.py \
-                import-sig \
-                -s "$SIG" \
-                ./release/specter_upgrade.bin \
-              > "$IMPORT_LOG" 2>&1; then
+            if ! python3 -Es "$GITHUB_WORKSPACE/trusted/bootloader/tools/upgrade-generator.py" \
+                import-sig -s "$SIG" \
+                ./release/specter_upgrade.bin > "$IMPORT_LOG" 2>&1; then
               cat "$IMPORT_LOG"
               {
                 echo "## ❌ Signature $SIGNATURE_INDEX could not be imported"
@@ -373,6 +359,8 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
+            # import-sig is silent on success; preserve a nonempty audit record.
+            printf 'Signature %s imported successfully.\n' "$SIGNATURE_INDEX" >> "$IMPORT_LOG"
             cat "$IMPORT_LOG"
 
             COUNT=$((COUNT + 1))
@@ -394,18 +382,12 @@ jobs:
           set -euo pipefail
 
           BEFORE_MESSAGE="$(
-            cat release/meta/signing-message-before.txt
+            cat "$RUNNER_TEMP/signing-message-before.txt"
           )"
 
           AFTER_MESSAGE="$(
-            docker run --rm \
-              --platform linux/amd64 \
-              --network none \
-              -v "$PWD:/app:ro" \
-              specter-reproducible \
-              python3 ./bootloader/tools/upgrade-generator.py \
-                message \
-                ./release/specter_upgrade.bin
+            python3 -Es "$GITHUB_WORKSPACE/trusted/bootloader/tools/upgrade-generator.py" \
+              message ./release/specter_upgrade.bin
           )"
 
           printf '%s\n' "$AFTER_MESSAGE" \
@@ -425,16 +407,17 @@ jobs:
           set -euo pipefail
 
           # Secondary, non-authoritative check. Uses the upstream helper as an
-          # independent second implementation. See the vendor-policy step above
+          # independent second implementation. See the vendor-policy step below
           # for the gate that actually decides pass/fail.
           docker run --rm \
             --platform linux/amd64 \
             --network none \
             -v "$PWD:/app:ro" \
+            -v "$GITHUB_WORKSPACE/trusted/bootloader/keys/production:/trusted-keys:ro" \
             specter-reproducible \
             python3 ./bootloader/tools/introspect-binary.py \
               --type upgrade \
-              --pubkeys "$GITHUB_WORKSPACE/trusted/bootloader/keys/production/pubkeys.c" \
+              --pubkeys /trusted-keys/pubkeys.c \
               --boot-threshold "$BOOT_THRESHOLD" \
               --main-threshold "$MAIN_THRESHOLD" \
               ./release/specter_upgrade.bin \
@@ -536,10 +519,14 @@ jobs:
             exit 1
           fi
 
-          if ! python3 trusted/tools/verify_release_signatures.py \
+          cmp -- "$RUNNER_TEMP/unsigned-upgrade.bin" \
+            "$FINAL_DIR/verification/specter_upgrade_unsigned_${RELEASE_TAG}.bin"
+
+          if ! python3 -I trusted/tools/verify_release_signatures.py \
             --upgrade "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin" \
             --pubkeys trusted/bootloader/keys/production/pubkeys.c \
             --provided-count "$PROVIDED_SIG_COUNT" \
+            --unsigned-upgrade "$RUNNER_TEMP/unsigned-upgrade.bin" \
             --require-bootloader \
             --require-main \
             --expected-version "$VERSION" \
@@ -558,7 +545,7 @@ jobs:
           fi
           cat "$FINAL_META/vendor-policy-check.txt"
 
-          if ! python3 trusted/tools/verify_initial_firmware.py \
+          if ! python3 -I trusted/tools/verify_initial_firmware.py \
             --initial "$FINAL_DIR/initial_firmware_${RELEASE_TAG}.bin" \
             --upgrade "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin" \
             --expected-version "$VERSION" \
@@ -722,13 +709,14 @@ jobs:
             echo "- Tag commit: \`$TAG_COMMIT\`"
             echo "- Tag commit is an ancestor of \`origin/master\` (reviewed history)"
             echo "- Main firmware version matches tag: **$VERSION**"
-            echo "- Firmware signing message unchanged while importing signatures"
+            echo "- Trusted verifier checked that all serialized payload sections match the unsigned build"
             echo "- **$PROVIDED_SIG_COUNT** signatures imported, all from production keys, no duplicate signer"
             echo "- Release key set is byte-identical to the reviewed master key set"
             echo "- Key set valid: thresholds within [1, number of eligible keys]"
             echo "- Bootloader policy enforced by the **master** copy of \`verify_release_signatures.py\`: >= $BOOT_THRESHOLD valid **vendor** signatures"
             echo "- Cross-checked with \`introspect-binary.py\` (from the release tag, non-authoritative)"
             echo "- Trusted release verification checked both ICR payload CRCs and matched the bootloader and main payloads to the signed upgrade"
+            echo "- Startup code is not vendor-signed by the upgrade format; independently reproduce the entire initial image before GPG signing"
             echo "- Final initial firmware hash matches the clean build output recorded before release tools ran"
             echo "- \`final-release/sha256.txt\` covers the signed upgrade + initial firmware (the unsigned reproducibility build is under \`verification/\`)"
             echo ""
