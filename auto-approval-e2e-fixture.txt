@@ -1,0 +1,1 @@
+Isolated fork-only fixture for testing the /build-auto workflow.
